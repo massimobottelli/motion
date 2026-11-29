@@ -5,16 +5,34 @@ Tests cover the full API contract defined in docs/API_CONTRACT.md:
 - Job creation (valid / invalid).
 - Job status transitions (queued -> processing -> completed / failed).
 - Result retrieval.
+- Video file serving.
 """
 
 from __future__ import annotations
 
-import io
 import json
-import re
 from pathlib import Path
-from unittest.mock import ANY
-# ── Health ──────────────────────────────────────────────────────────────────
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import jobs
+
+
+# ── Helpers ─────────────────────────────────────────────────────────────────
+
+
+def _seed_job(job_id: str, status: str = "completed",
+              progress: int = 100, message: str = "",
+              **extra: Any) -> None:
+    jobs[job_id] = {
+        "job_id": job_id,
+        "status": status,
+        "progress": progress,
+        "message": message,
+        **extra,
+    }
 
 
 class TestHealth:
@@ -74,8 +92,6 @@ class TestCreateJob:
 
 import pytest
 from fastapi.testclient import TestClient
-# ── Job status ──────────────────────────────────────────────────────────────
-
 
 class TestGetJob:
     def test_returns_404_for_unknown_job(self, client: TestClient):
@@ -83,14 +99,7 @@ class TestGetJob:
         assert resp.status_code == 404
 
     def test_returns_queued_job(self, client: TestClient):
-        from app.main import jobs
-
-        jobs["test-1"] = {
-            "job_id": "test-1",
-            "status": "queued",
-            "progress": 0,
-            "message": "In coda",
-        }
+        _seed_job("test-1", "queued", 0, "In coda")
         resp = client.get("/api/jobs/test-1")
         assert resp.status_code == 200
         body = resp.json()
@@ -99,31 +108,19 @@ class TestGetJob:
         assert body["progress"] == 0
 
     def test_returns_completed_job(self, client: TestClient):
-        from app.main import jobs
-
-        jobs["test-2"] = {
-            "job_id": "test-2",
-            "status": "completed",
-            "progress": 100,
-            "message": "Done",
-        }
+        _seed_job("test-2", "completed")
         resp = client.get("/api/jobs/test-2")
         assert resp.status_code == 200
         assert resp.json()["status"] == "completed"
 
     def test_returns_failed_job(self, client: TestClient):
-        from app.main import jobs
-
-        jobs["test-3"] = {
-            "job_id": "test-3",
-            "status": "failed",
-            "progress": 50,
-            "message": "Something went wrong",
-        }
+        _seed_job("test-3", "failed", 50, "Something went wrong")
         resp = client.get("/api/jobs/test-3")
         assert resp.status_code == 200
         assert resp.json()["status"] == "failed"
         assert resp.json()["message"] == "Something went wrong"
+
+
 # ── Result retrieval ────────────────────────────────────────────────────────
 
 
@@ -133,31 +130,17 @@ class TestGetResult:
         assert resp.status_code == 404
 
     def test_returns_409_for_incomplete_job(self, client: TestClient):
-        from app.main import jobs
-
-        jobs["test-4"] = {
-            "job_id": "test-4",
-            "status": "processing",
-            "progress": 50,
-            "message": "...",
-        }
+        _seed_job("test-4", "processing", 50, "...")
         resp = client.get("/api/jobs/test-4/result")
         assert resp.status_code == 409
 
     def test_returns_animation_json_when_completed(
         self, client: TestClient, tmp_path: Path
     ):
-        from app.main import jobs, RESULT_DIR
         import app.main as main_module
-
         main_module.RESULT_DIR = tmp_path
 
-        jobs["test-5"] = {
-            "job_id": "test-5",
-            "status": "completed",
-            "progress": 100,
-            "message": "",
-        }
+        _seed_job("test-5", "completed")
         result_path = tmp_path / "test-5.json"
         payload = {
             "fps": 30.0,
@@ -177,4 +160,32 @@ class TestGetResult:
         assert body["frameCount"] == 1
         assert body["jointNames"] == ["nose"]
 
-from app.main import MODEL_PATH
+
+# ── Video serving ───────────────────────────────────────────────────────────
+
+
+class TestVideoEndpoint:
+    def test_returns_404_for_unknown_job(self, client: TestClient):
+        resp = client.get("/api/jobs/unknown/video")
+        assert resp.status_code == 404
+
+    def test_returns_409_for_incomplete_job(self, client: TestClient):
+        _seed_job("test-v1", "processing", 50, "...")
+        resp = client.get("/api/jobs/test-v1/video")
+        assert resp.status_code == 409
+
+    def test_returns_404_when_no_video_path(self, client: TestClient):
+        _seed_job("test-v2", "completed")
+        resp = client.get("/api/jobs/test-v2/video")
+        assert resp.status_code == 404
+
+    def test_serves_video_file_when_path_exists(
+        self, client: TestClient, tmp_path: Path
+    ):
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"\x00\x00\x00\x00fake-mp4")
+
+        _seed_job("test-v3", "completed", video_path=str(video_file))
+        resp = client.get("/api/jobs/test-v3/video")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "video/mp4"

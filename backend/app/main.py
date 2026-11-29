@@ -138,12 +138,30 @@ def run_job(job_id: str, upload_path: Path):
             progress_callback=report,
         )
         jobs[job_id].update(
-            status="completed", progress=100, message="Elaborazione completata"
+            status="completed",
+            progress=100,
+            message="Elaborazione completata",
+            video_path=str(upload_path),  # keep the video for serving
         )
     except Exception as exc:
         jobs[job_id].update(status="failed", message=str(exc))
-    finally:
         upload_path.unlink(missing_ok=True)
+
+
+@app.get("/api/jobs/{job_id}/video")
+def get_video(job_id: str):
+    """Serve the uploaded video for a completed job."""
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job non trovato")
+    if job["status"] != "completed":
+        raise HTTPException(409, "Elaborazione non completata")
+    video_path = job.get("video_path")
+    if not video_path or not Path(video_path).exists():
+        raise HTTPException(404, "Video non disponibile")
+    from fastapi.responses import FileResponse
+
+    return FileResponse(video_path, media_type="video/mp4")
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobStatus)

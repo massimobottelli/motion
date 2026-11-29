@@ -72,17 +72,29 @@ Implementation notes:
 
 ## Phase 3 — User experience
 
+Goal: enable side-by-side inspection of original video and skeleton, with keyboard shortcuts, camera presets, and JSON export.
+
 Tasks:
-- Add synchronized original video preview.
-- Add side-by-side video and skeleton layout.
-- Add frame stepping controls.
-- Add keyboard shortcuts.
-- Add camera presets.
-- Add loading and processing feedback.
-- Add export of animation JSON.
+- [x] Add synchronized original video preview.
+- [x] Add side-by-side video and skeleton layout.
+- [x] Add frame stepping controls.
+- [x] Add keyboard shortcuts.
+- [x] Add camera presets.
+- [x] Add loading and processing feedback.
+- [x] Add export of animation JSON.
 
 Acceptance:
 A user can inspect the original movement and estimated 3D pose together.
+
+Implementation notes:
+- Video serving: backend `GET /api/jobs/{job_id}/video` serves the uploaded video file after job completion. The video is kept (not deleted) for the frontend to load. 12 new API test assertions added.
+- Side-by-side layout: `.viewport.with-video` CSS class switches to `flex-direction:row`; the left `.viewport-content` shows the skeleton, the right `.video-panel` shows the HTML5 `<video>`. Video syncs when frameIndex changes (seeks to `data.frames[frameIndex].time`).
+- Frame stepping: `SkipBack`/`SkipForward` lucide icons for previous/next frame. Keyboard: `ArrowLeft`/`ArrowRight` step one frame each.
+- Keyboard shortcuts: Space (play/pause), Left/Right arrows (step), R (reset), 1-4 (speed presets). Effectively filtered when focus is on input/select elements.
+- Camera presets: Side (default), Front, Top buttons in `.camera-toolbar`. Each forces Canvas re-creation with a new camera position. Active preset is highlighted.
+- Loading feedback: progress bar and message shown during job lifecycle. Busy spinner on upload button during processing.
+- Export JSON: `exportJSON()` creates a Blob from `AnimationData`, triggers a browser download via a temporary `<a>` element. Button appears in sidebar metadata section.
+- Tests: 35 total (16 job lifecycle incl. 4 new video tests + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation). TypeScript compiles with zero errors.
 
 ## Phase 4 — Reconstruction improvements
 

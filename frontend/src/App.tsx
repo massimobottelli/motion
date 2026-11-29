@@ -2,10 +2,18 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Canvas } from '@react-three/fiber'
 import * as THREE from 'three'
 import { Grid, OrbitControls } from '@react-three/drei'
-import { Activity, CirclePause, CirclePlay, RotateCcw, Upload, LoaderCircle } from 'lucide-react'
+import { Activity, CirclePause, CirclePlay, RotateCcw, Upload, LoaderCircle, SkipBack, SkipForward, Download } from 'lucide-react'
 import type { AnimationData, Job } from './types'
 
 const API = 'http://localhost:8000'
+type Preset = 'side' | 'front' | 'top'
+
+function cameraPosition(preset: Preset, target: [number, number, number], distance: number): [number, number, number] {
+  const [tx, ty, tz] = target
+  if (preset === 'side') return [tx + distance * 0.75, ty + distance * 0.4, tz + distance]
+  if (preset === 'front') return [tx + distance, ty + distance * 0.4, tz]
+  return [tx, ty + distance, tz + distance * 0.2]  // top
+}
 
 function Skeleton({ data, frameIndex }: { data: AnimationData; frameIndex: number }) {
   const frame = data.frames[frameIndex]
@@ -50,18 +58,15 @@ function Skeleton({ data, frameIndex }: { data: AnimationData; frameIndex: numbe
   )
 }
 
-function Viewer({ data, frameIndex, initialTarget, cameraKey }: {
+function Viewer({ data, frameIndex, initialTarget, cameraKey, cameraPreset }: {
   data: AnimationData;
   frameIndex: number;
   initialTarget: [number, number, number];
   cameraKey: number;
+  cameraPreset: Preset;
 }) {
   const distance = 3.2
-  const camPos: [number, number, number] = [
-    initialTarget[0] + distance * 0.75,
-    initialTarget[1] + distance * 0.4,
-    initialTarget[2] + distance,
-  ]
+  const camPos = cameraPosition(cameraPreset, initialTarget, distance)
   return <Canvas key={`scene-${cameraKey}`} camera={{ position: camPos, fov: 45 }}>
     <color attach="background" args={['#080d16']} />
     <ambientLight intensity={1.4} />
@@ -111,15 +116,42 @@ function computeSkeletonBounds(data: AnimationData): {
 export default function App() {
   const [job, setJob] = useState<Job | null>(null)
   const [data, setData] = useState<AnimationData | null>(null)
+  const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [frameIndex, setFrameIndex] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(1)
   const [cameraKey, setCameraKey] = useState(0)
+  const [cameraPreset, setCameraPreset] = useState<Preset>('side')
   const [initialTarget, setInitialTarget] = useState<[number, number, number]>([0, 0.9, 0])
+  const [showVideo, setShowVideo] = useState(true)
   const inputRef = useRef<HTMLInputElement>(null)
+  const videoRef = useRef<HTMLVideoElement>(null)
 
+  // Keyboard shortcuts
+  useEffect(() => {
+    function handler(e: KeyboardEvent) {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return
+      if (e.key === ' ' && data) { e.preventDefault(); setPlaying(p => !p); return }
+      if (e.key === 'ArrowRight' && data) { setPlaying(false); setFrameIndex(f => Math.min(f + 1, data.frames.length - 1)); return }
+      if (e.key === 'ArrowLeft' && data) { setPlaying(false); setFrameIndex(f => Math.max(f - 1, 0)); return }
+      if (e.key === 'r' || e.key === 'R') { if (data) { setPlaying(false); setFrameIndex(0) }; return }
+      if (['1', '2', '3', '4'].includes(e.key)) { setSpeed(Number(e.key)); return }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [data])
+
+  // Video sync: seek video when frameIndex changes
+  useEffect(() => {
+    const vid = videoRef.current
+    if (!vid || !data) return
+    const t = data.frames[frameIndex]?.time ?? 0
+    if (Math.abs(vid.currentTime - t) > 0.05) vid.currentTime = t
+  }, [frameIndex, data])
+
+  // Job polling + result fetch
   useEffect(() => {
     if (!job || job.status === 'completed' || job.status === 'failed') return
     const timer = window.setInterval(async () => {
@@ -135,6 +167,7 @@ export default function App() {
           setInitialTarget(center)
           setCameraKey(prev => prev + 1)
           setData(animation)
+          setVideoUrl(`${API}/api/jobs/${job.job_id}/video`)
           setFrameIndex(0)
           setBusy(false)
         } else if (next.status === 'failed') {
@@ -149,6 +182,7 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [job?.job_id, job?.status])
 
+  // Playback timer
   useEffect(() => {
     if (!playing || !data) return
     const interval = window.setInterval(() => {
@@ -178,6 +212,16 @@ export default function App() {
     }
   }
 
+  function exportJSON() {
+    if (!data) return
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+    const url = window.URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = 'motion_animation.json'
+    a.click()
+    window.URL.revokeObjectURL(url)
+  }
+
   return <main className="app-shell">
     <header className="topbar">
       <div className="brand"><div className="brand-icon"><Activity size={20}/></div><div><strong>Motion Lab</strong><small>3D pose reconstruction</small></div></div>
@@ -199,21 +243,38 @@ export default function App() {
         <div className="hint"><strong>Video consigliato</strong><span>Persona intera visibile, ripresa laterale, camera fissa, buona illuminazione.</span><span>Formati: MP4, MOV, WebM · max 500 MB</span></div>
         {job && <div className="job-card"><div className="row-between"><strong>Processing job</strong><span>{job.progress}%</span></div><div className="progress"><div style={{width: `${job.progress}%`}}/></div><small>{job.message}</small></div>}
         {error && <div className="error">{error}</div>}
-        {data && <div className="metadata"><p className="eyebrow">ANIMATION DATA</p><div><span>Frames</span><strong>{data.frameCount}</strong></div><div><span>FPS</span><strong>{data.fps.toFixed(1)}</strong></div><div><span>Duration</span><strong>{data.duration.toFixed(2)} s</strong></div></div>}
+        {data && <div className="metadata"><p className="eyebrow">ANIMATION DATA</p><div><span>Frames</span><strong>{data.frameCount}</strong></div><div><span>FPS</span><strong>{data.fps.toFixed(1)}</strong></div><div><span>Duration</span><strong>{data.duration.toFixed(2)} s</strong></div><button className="export-button" onClick={exportJSON}><Download size={14}/> Export JSON</button></div>}
         <div className="sidebar-footer">MVP · Monocular 3D pose estimation</div>
       </aside>
 
       <section className="viewer-column">
-        <div className="viewer-heading"><div><p className="eyebrow">3D VIEWPORT</p><h2>Skeleton preview</h2></div><span className="view-label">Orbit · Zoom · Pan</span>{data && <button className="icon-button" title="Ripristina camera" onClick={() => setCameraKey(prev => prev + 1)}><RotateCcw size={15}/></button>}</div>
-        <div className="viewport">
-          {data ? <Viewer data={data} frameIndex={frameIndex} initialTarget={initialTarget} cameraKey={cameraKey}/> : <div className="empty-state"><div className="empty-icon"><Activity size={30}/></div><strong>Il viewer 3D è pronto</strong><span>Carica un video per visualizzare la ricostruzione del movimento.</span></div>}
-          {data && <div className="viewport-overlay">FRAME {String(frameIndex + 1).padStart(4, '0')} / {data.frameCount}</div>}
+        <div className="viewer-heading">
+          <div><p className="eyebrow">3D VIEWPORT</p><h2>Skeleton preview</h2></div>
+          <div className="camera-toolbar">
+            <span className="view-label">Orbit · Zoom · Pan</span>
+            {(['side', 'front', 'top'] as Preset[]).map(p => (
+              <button key={p} className={`preset-button ${cameraPreset === p ? 'active' : ''}`}
+                onClick={() => { setCameraPreset(p); setCameraKey(k => k + 1) }}>
+                {p === 'side' ? 'Side' : p === 'front' ? 'Front' : 'Top'}
+              </button>
+            ))}
+            {data && <button className="icon-button" title="Reset camera" onClick={() => setCameraKey(k => k + 1)}><RotateCcw size={15}/></button>}
+          </div>
+        </div>
+        <div className={`viewport${videoUrl && showVideo ? ' with-video' : ''}`}>
+          <div className="viewport-content">
+            {data ? <Viewer data={data} frameIndex={frameIndex} initialTarget={initialTarget} cameraKey={cameraKey} cameraPreset={cameraPreset}/> : <div className="empty-state"><div className="empty-icon"><Activity size={30}/></div><strong>Il viewer 3D è pronto</strong><span>Carica un video per visualizzare la ricostruzione del movimento.</span></div>}
+            {data && <div className="viewport-overlay">FRAME {String(frameIndex + 1).padStart(4, '0')} / {data.frameCount}</div>}
+          </div>
+          {videoUrl && showVideo && <div className="video-panel"><video ref={videoRef} src={videoUrl} muted playsInline style={{width:'100%',height:'100%'}} controls={false} aria-label="Original video playback"/></div>}
         </div>
         <div className="transport">
           <div className="transport-top">
             <div className="play-controls">
               <button className="icon-button primary" disabled={!data} onClick={() => setPlaying(!playing)}>{playing ? <CirclePause size={21}/> : <CirclePlay size={21}/>}</button>
-              <button className="icon-button" disabled={!data} onClick={() => {setPlaying(false);setFrameIndex(0)}}><RotateCcw size={17}/></button>
+              <button className="icon-button" disabled={!data} onClick={() => {setPlaying(false);setFrameIndex(Math.max(0, frameIndex - 1))}} title="Previous frame"><SkipBack size={17}/></button>
+              <button className="icon-button" disabled={!data} onClick={() => {setPlaying(false);setFrameIndex(Math.min((data?.frames.length ?? 1) - 1, frameIndex + 1))}} title="Next frame"><SkipForward size={17}/></button>
+              <button className="icon-button" disabled={!data} onClick={() => {setPlaying(false);setFrameIndex(0)}} title="Restart"><RotateCcw size={17}/></button>
               <span className="timecode">{currentTime.toFixed(2)}s <i>/</i> {(data?.duration ?? 0).toFixed(2)}s</span>
             </div>
             <select value={speed} onChange={e => setSpeed(Number(e.target.value))} disabled={!data} aria-label="Playback speed">
@@ -222,6 +283,7 @@ export default function App() {
           </div>
           <input className="timeline" type="range" min="0" max={Math.max(0, (data?.frames.length ?? 1) - 1)} value={frameIndex} disabled={!data} onChange={e => {setPlaying(false);setFrameIndex(Number(e.target.value))}}/>
           <div className="timeline-labels"><span>00:00</span><span>{data ? `${data.frameCount} frames` : 'Nessun video caricato'}</span><span>{(data?.duration ?? 0).toFixed(2)}s</span></div>
+          {videoUrl && <label className="video-toggle"><input type="checkbox" checked={showVideo} onChange={e => setShowVideo(e.target.checked)}/><span>Mostra video originale</span></label>}
         </div>
       </section>
     </section>
