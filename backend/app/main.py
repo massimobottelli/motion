@@ -1,16 +1,27 @@
 from __future__ import annotations
 
+import json
 import os
 import uuid
 import shutil
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+import cv2
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .processor import process_video
+from .schemas import (
+    AnimationResponse,
+    ErrorResponse,
+    HealthResponse,
+    JobCreateResponse,
+    JobStatus,
+)
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
@@ -36,19 +47,46 @@ jobs: dict[str, dict[str, Any]] = {}
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
+# ── Exception handlers ─────────────────────────────────────────────────────
 
-@app.get("/api/health")
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(request: Request, exc: RequestValidationError):
+    """Return consistent 422 error detail for invalid request payloads."""
+    return JSONResponse(
+        status_code=422,
+        content=ErrorResponse(detail=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_handler(request: Request, exc: Exception):
+    """Catch-all that returns a deterministic 500 without leaking stack traces."""
+    return JSONResponse(
+        status_code=500,
+        content=ErrorResponse(detail="Errore interno del server.").model_dump(),
+    )
+
+
+# ── Endpoints ───────────────────────────────────────────────────────────────
+
+
+@app.get("/api/health", response_model=HealthResponse)
 def health():
-    return {"status": "ok", "model_available": MODEL_PATH.exists()}
+    return HealthResponse(status="ok", model_available=MODEL_PATH.exists())
 
 
-@app.post("/api/jobs")
+@app.post("/api/jobs", response_model=JobCreateResponse)
 async def create_job(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
-        raise HTTPException(400, "Formato non supportato. Usa MP4, MOV, WebM o M4V.")
+        raise HTTPException(
+            400, "Formato non supportato. Usa MP4, MOV, WebM o M4V."
+        )
     if not MODEL_PATH.exists():
-        raise HTTPException(503, "Modello MediaPipe mancante. Segui le istruzioni nel README.")
+        raise HTTPException(
+            503, "Modello MediaPipe mancante. Segui le istruzioni nel README."
+        )
 
     job_id = str(uuid.uuid4())
     upload_path = UPLOAD_DIR / f"{job_id}{suffix}"
@@ -61,14 +99,28 @@ async def create_job(background_tasks: BackgroundTasks, file: UploadFile = File(
                 if size > MAX_UPLOAD_BYTES:
                     out.close()
                     upload_path.unlink(missing_ok=True)
-                    raise HTTPException(413, "Video troppo grande: limite 500 MB.")
+                    raise HTTPException(
+                        413, "Video troppo grande: limite 500 MB."
+                    )
                 out.write(chunk)
     finally:
         await file.close()
 
-    jobs[job_id] = {"job_id": job_id, "status": "queued", "progress": 0, "message": "In coda"}
+    # Quick validity check: try to open with OpenCV.
+    probe = cv2.VideoCapture(str(upload_path))
+    if not probe.isOpened():
+        upload_path.unlink(missing_ok=True)
+        raise HTTPException(400, "Il file non contiene un video valido.")
+    probe.release()
+
+    jobs[job_id] = {
+        "job_id": job_id,
+        "status": "queued",
+        "progress": 0,
+        "message": "In coda",
+    }
     background_tasks.add_task(run_job, job_id, upload_path)
-    return {"job_id": job_id, "status": "queued"}
+    return JobCreateResponse(job_id=job_id, status="queued")
 
 
 def run_job(job_id: str, upload_path: Path):
@@ -85,19 +137,26 @@ def run_job(job_id: str, upload_path: Path):
             output_path=result_path,
             progress_callback=report,
         )
-        jobs[job_id].update(status="completed", progress=100, message="Elaborazione completata")
+        jobs[job_id].update(
+            status="completed", progress=100, message="Elaborazione completata"
+        )
     except Exception as exc:
         jobs[job_id].update(status="failed", message=str(exc))
     finally:
         upload_path.unlink(missing_ok=True)
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", response_model=JobStatus)
 def get_job(job_id: str):
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Job non trovato")
-    return job
+    return JobStatus(
+        job_id=job["job_id"],
+        status=job["status"],
+        progress=job.get("progress", 0),
+        message=job.get("message", ""),
+    )
 
 
 @app.get("/api/jobs/{job_id}/result")
@@ -110,4 +169,6 @@ def get_result(job_id: str):
     result_path = RESULT_DIR / f"{job_id}.json"
     if not result_path.exists():
         raise HTTPException(404, "Risultato non disponibile")
-    return JSONResponse(content=__import__("json").loads(result_path.read_text()))
+    return JSONResponse(
+        content=json.loads(result_path.read_text())
+    )

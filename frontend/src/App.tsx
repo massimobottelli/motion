@@ -41,16 +41,62 @@ function Skeleton({ data, frameIndex }: { data: AnimationData; frameIndex: numbe
   )
 }
 
-function Viewer({ data, frameIndex }: { data: AnimationData; frameIndex: number }) {
-  return <Canvas camera={{ position: [2.4, 1.5, 3.2], fov: 45 }}>
+function Viewer({ data, frameIndex, initialTarget, cameraKey }: {
+  data: AnimationData;
+  frameIndex: number;
+  initialTarget: [number, number, number];
+  cameraKey: number;
+}) {
+  const distance = 3.2
+  const camPos: [number, number, number] = [
+    initialTarget[0] + distance * 0.75,
+    initialTarget[1] + distance * 0.4,
+    initialTarget[2] + distance,
+  ]
+  return <Canvas key={`scene-${cameraKey}`} camera={{ position: camPos, fov: 45 }}>
     <color attach="background" args={['#080d16']} />
     <ambientLight intensity={1.4} />
     <directionalLight position={[3, 5, 4]} intensity={2} />
     <Grid args={[10, 10]} cellColor="#263345" sectionColor="#41536a" fadeDistance={12} />
     <axesHelper args={[0.6]} />
     <Skeleton data={data} frameIndex={frameIndex} />
-    <OrbitControls makeDefault enableDamping target={[0, 0.9, 0]} />
+    <OrbitControls makeDefault enableDamping target={initialTarget} />
   </Canvas>
+}
+
+function computeSkeletonBounds(data: AnimationData): {
+  center: [number, number, number];
+  spread: number;
+} {
+  let minX = Infinity, maxX = -Infinity
+  let minY = Infinity, maxY = -Infinity
+  let minZ = Infinity, maxZ = -Infinity
+  let count = 0
+
+  for (const frame of data.frames) {
+    if (!frame.joints) continue
+    for (const j of frame.joints) {
+      if (j.length >= 3) {
+        const [x, y, z] = j
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          minX = Math.min(minX, x); maxX = Math.max(maxX, x)
+          minY = Math.min(minY, y); maxY = Math.max(maxY, y)
+          minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z)
+          count++
+        }
+      }
+    }
+  }
+
+  if (count === 0) return { center: [0, 0.9, 0], spread: 1.5 }
+
+  const center: [number, number, number] = [
+    (minX + maxX) / 2,
+    (minY + maxY) / 2,
+    (minZ + maxZ) / 2,
+  ]
+  const spread = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 0.5)
+  return { center, spread }
 }
 
 export default function App() {
@@ -61,6 +107,8 @@ export default function App() {
   const [frameIndex, setFrameIndex] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(1)
+  const [cameraKey, setCameraKey] = useState(0)
+  const [initialTarget, setInitialTarget] = useState<[number, number, number]>([0, 0.9, 0])
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -74,6 +122,9 @@ export default function App() {
           const result = await fetch(`${API}/api/jobs/${job.job_id}/result`)
           if (!result.ok) throw new Error('Impossibile scaricare il risultato')
           const animation: AnimationData = await result.json()
+          const { center } = computeSkeletonBounds(animation)
+          setInitialTarget(center)
+          setCameraKey(prev => prev + 1)
           setData(animation)
           setFrameIndex(0)
           setBusy(false)
@@ -144,9 +195,9 @@ export default function App() {
       </aside>
 
       <section className="viewer-column">
-        <div className="viewer-heading"><div><p className="eyebrow">3D VIEWPORT</p><h2>Skeleton preview</h2></div><span className="view-label">Orbit · Zoom · Pan</span></div>
+        <div className="viewer-heading"><div><p className="eyebrow">3D VIEWPORT</p><h2>Skeleton preview</h2></div><span className="view-label">Orbit · Zoom · Pan</span>{data && <button className="icon-button" title="Ripristina camera" onClick={() => setCameraKey(prev => prev + 1)}><RotateCcw size={15}/></button>}</div>
         <div className="viewport">
-          {data ? <Viewer data={data} frameIndex={frameIndex}/> : <div className="empty-state"><div className="empty-icon"><Activity size={30}/></div><strong>Il viewer 3D è pronto</strong><span>Carica un video per visualizzare la ricostruzione del movimento.</span></div>}
+          {data ? <Viewer data={data} frameIndex={frameIndex} initialTarget={initialTarget} cameraKey={cameraKey}/> : <div className="empty-state"><div className="empty-icon"><Activity size={30}/></div><strong>Il viewer 3D è pronto</strong><span>Carica un video per visualizzare la ricostruzione del movimento.</span></div>}
           {data && <div className="viewport-overlay">FRAME {String(frameIndex + 1).padStart(4, '0')} / {data.frameCount}</div>}
         </div>
         <div className="transport">

@@ -21,18 +21,28 @@ A valid video produces a visible 3D skeleton.
 
 ## Phase 1 — Core MVP reliability
 
+Goal: improved reliability through structured validation, error handling, and tests.
+
 Tasks:
-- Add Pydantic response schemas.
-- Improve upload validation.
-- Improve error handling.
-- Add job lifecycle tests.
-- Add pose processing tests.
-- Add animation schema validation.
-- Fix camera initial framing.
-- Add camera reset control.
+- [x] Add Pydantic response schemas.
+- [x] Improve upload validation.
+- [x] Improve error handling.
+- [x] Add job lifecycle tests.
+- [x] Add pose processing tests.
+- [x] Add animation schema validation.
+- [x] Fix camera initial framing.
+- [x] Add camera reset control.
 
 Acceptance:
 Processing and rendering work consistently across multiple sample videos.
+
+Implementation notes:
+- Schemas: `backend/app/schemas.py` — `HealthResponse`, `JobCreateResponse`, `JobStatus`, `AnimationResponse`, `FrameData`, `ErrorResponse`.
+- Upload validation: OpenCV probe after upload to reject non-video files.
+- Error handling: `RequestValidationError` handler → 422; generic `Exception` handler → 500, both return `{"detail": "..."}`.
+- Tests: 23 tests covering health, job creation/validation, status transitions, result retrieval, bone topology, and schema validation.
+- Camera auto-framing: `computeSkeletonBounds()` computes center of all joint positions across all frames; `OrbitControls` target set to center; Canvas `camera` computed from center + fixed distance.
+- Camera reset: `cameraKey` counter forces Canvas re-creation; reset button in viewport heading. Camera state independent of skeleton coordinates (per ADR-010).
 
 ## Phase 2 — Animation quality
 
