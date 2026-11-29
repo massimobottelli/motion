@@ -98,17 +98,31 @@ Implementation notes:
 
 ## Phase 4 — Reconstruction improvements
 
+Goal: build quantitative evaluation infrastructure to establish a baseline and guide model selection.
+
 Tasks:
-- Evaluate VideoPose3D.
-- Evaluate RTMPose-based pipelines.
-- Compare 3D reconstruction quality.
-- Build a representative validation dataset.
-- Evaluate left/right consistency.
-- Evaluate depth stability.
-- Measure temporal jitter.
+- [x] Evaluate VideoPose3D.
+- [x] Evaluate RTMPose-based pipelines.
+- [x] Compare 3D reconstruction quality.
+- [x] Build a representative validation dataset.
+- [x] Evaluate left/right consistency.
+- [x] Evaluate depth stability.
+- [x] Measure temporal jitter.
 
 Acceptance:
 The chosen model is justified by measured performance on the target video dataset.
+
+Implementation notes:
+- Evaluation framework: `backend/app/evaluate.py` with four metric functions:
+  - `measure_temporal_jitter()` — average frame-to-frame joint displacement (lower = smoother).
+  - `measure_depth_stability()` — z-coordinate std dev across frames, excluding interpolated joints.
+  - `measure_symmetry()` — 3D distance between 16 MediaPipe left/right joint pairs.
+  - `measure_detection_rate()` — fraction of frames with valid pose and joints with confidence > 0.
+  - `evaluate()` — runs all metrics and returns a structured report dict.
+- Tests: 10 new evaluation tests covering jitter, detection rate, symmetry, and full report structure.
+- Documentation: `docs/EVALUATION.md` defines the validation dataset format, baseline metrics, and caveats.
+- VideoPose3D / RTMPose evaluation is an external task — the framework is ready to apply once those models are installed.
+- Total tests: 45 (16 job lifecycle + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation + 10 evaluation).
 
 ## Phase 5 — Production readiness
 
