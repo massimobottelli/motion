@@ -1,0 +1,169 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Canvas } from '@react-three/fiber'
+import * as THREE from 'three'
+import { Grid, OrbitControls } from '@react-three/drei'
+import { Activity, CirclePause, CirclePlay, RotateCcw, Upload, LoaderCircle } from 'lucide-react'
+import type { AnimationData, Job } from './types'
+
+const API = 'http://localhost:8000'
+
+function Skeleton({ data, frameIndex }: { data: AnimationData; frameIndex: number }) {
+  const frame = data.frames[frameIndex]
+  const points = frame?.joints
+  const valid = points && points.length > 0
+
+  return (
+    <group>
+      {valid && data.bones.map(([a, b], i) => {
+        const p1 = points[a], p2 = points[b]
+        if (!p1 || !p2 || p1.length < 3 || p2.length < 3) return null
+        const start: [number, number, number] = [p1[0], p1[1], p1[2]]
+        const end: [number, number, number] = [p2[0], p2[1], p2[2]]
+        const mid: [number, number, number] = [(start[0]+end[0])/2, (start[1]+end[1])/2, (start[2]+end[2])/2]
+        const direction = [end[0]-start[0], end[1]-start[1], end[2]-start[2]]
+        const length = Math.hypot(...direction)
+        if (!Number.isFinite(length) || length < 0.0001) return null
+        const quaternion = new THREE.Quaternion()
+        const vector = new THREE.Vector3(...direction).normalize()
+        quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), vector)
+        return <mesh key={`bone-${i}`} position={mid} quaternion={quaternion}>
+          <cylinderGeometry args={[0.012, 0.012, length, 8]} />
+          <meshStandardMaterial color="#9bd8ff" roughness={0.45} />
+        </mesh>
+      })}
+      {valid && points.map((p, i) => p ? (
+        <mesh key={`joint-${i}`} position={[p[0], p[1], p[2]]}>
+          <sphereGeometry args={[0.022, 10, 10]} />
+          <meshStandardMaterial color="#ffffff" />
+        </mesh>
+      ) : null)}
+    </group>
+  )
+}
+
+function Viewer({ data, frameIndex }: { data: AnimationData; frameIndex: number }) {
+  return <Canvas camera={{ position: [2.4, 1.5, 3.2], fov: 45 }}>
+    <color attach="background" args={['#080d16']} />
+    <ambientLight intensity={1.4} />
+    <directionalLight position={[3, 5, 4]} intensity={2} />
+    <Grid args={[10, 10]} cellColor="#263345" sectionColor="#41536a" fadeDistance={12} />
+    <axesHelper args={[0.6]} />
+    <Skeleton data={data} frameIndex={frameIndex} />
+    <OrbitControls makeDefault enableDamping target={[0, 0.9, 0]} />
+  </Canvas>
+}
+
+export default function App() {
+  const [job, setJob] = useState<Job | null>(null)
+  const [data, setData] = useState<AnimationData | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [frameIndex, setFrameIndex] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const [speed, setSpeed] = useState(1)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!job || job.status === 'completed' || job.status === 'failed') return
+    const timer = window.setInterval(async () => {
+      try {
+        const response = await fetch(`${API}/api/jobs/${job.job_id}`)
+        const next: Job = await response.json()
+        setJob(next)
+        if (next.status === 'completed') {
+          const result = await fetch(`${API}/api/jobs/${job.job_id}/result`)
+          if (!result.ok) throw new Error('Impossibile scaricare il risultato')
+          const animation: AnimationData = await result.json()
+          setData(animation)
+          setFrameIndex(0)
+          setBusy(false)
+        } else if (next.status === 'failed') {
+          setError(next.message)
+          setBusy(false)
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Errore di comunicazione')
+        setBusy(false)
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [job?.job_id, job?.status])
+
+  useEffect(() => {
+    if (!playing || !data) return
+    const interval = window.setInterval(() => {
+      setFrameIndex(current => {
+        if (current >= data.frames.length - 1) { setPlaying(false); return 0 }
+        return current + 1
+      })
+    }, 1000 / (data.fps * speed))
+    return () => window.clearInterval(interval)
+  }, [playing, data, speed])
+
+  const currentTime = useMemo(() => data?.frames[frameIndex]?.time ?? 0, [data, frameIndex])
+
+  async function upload(file?: File) {
+    if (!file) return
+    setError(''); setData(null); setJob(null); setBusy(true); setPlaying(false)
+    const form = new FormData()
+    form.append('file', file)
+    try {
+      const response = await fetch(`${API}/api/jobs`, { method: 'POST', body: form })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.detail || 'Upload non riuscito')
+      setJob({ job_id: body.job_id, status: body.status, progress: 0, message: 'Upload completato' })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Errore durante l’upload')
+      setBusy(false)
+    }
+  }
+
+  return <main className="app-shell">
+    <header className="topbar">
+      <div className="brand"><div className="brand-icon"><Activity size={20}/></div><div><strong>Motion Lab</strong><small>3D pose reconstruction</small></div></div>
+      <span className="status-pill"><span className="status-dot"/> MVP · Server processing</span>
+    </header>
+
+    <section className="workspace">
+      <aside className="sidebar">
+        <div>
+          <p className="eyebrow">PROJECT</p>
+          <h1>Motion analysis</h1>
+          <p className="muted">Carica un video laterale per generare uno scheletro 3D navigabile.</p>
+        </div>
+        <button className="upload-button" onClick={() => inputRef.current?.click()} disabled={busy}>
+          {busy ? <LoaderCircle className="spin" size={18}/> : <Upload size={18}/>}
+          {busy ? 'Elaborazione…' : 'Carica video'}
+        </button>
+        <input ref={inputRef} type="file" accept="video/mp4,video/quicktime,video/webm,.m4v" hidden onChange={e => upload(e.target.files?.[0])}/>
+        <div className="hint"><strong>Video consigliato</strong><span>Persona intera visibile, ripresa laterale, camera fissa, buona illuminazione.</span><span>Formati: MP4, MOV, WebM · max 500 MB</span></div>
+        {job && <div className="job-card"><div className="row-between"><strong>Processing job</strong><span>{job.progress}%</span></div><div className="progress"><div style={{width: `${job.progress}%`}}/></div><small>{job.message}</small></div>}
+        {error && <div className="error">{error}</div>}
+        {data && <div className="metadata"><p className="eyebrow">ANIMATION DATA</p><div><span>Frames</span><strong>{data.frameCount}</strong></div><div><span>FPS</span><strong>{data.fps.toFixed(1)}</strong></div><div><span>Duration</span><strong>{data.duration.toFixed(2)} s</strong></div></div>}
+        <div className="sidebar-footer">MVP · Monocular 3D pose estimation</div>
+      </aside>
+
+      <section className="viewer-column">
+        <div className="viewer-heading"><div><p className="eyebrow">3D VIEWPORT</p><h2>Skeleton preview</h2></div><span className="view-label">Orbit · Zoom · Pan</span></div>
+        <div className="viewport">
+          {data ? <Viewer data={data} frameIndex={frameIndex}/> : <div className="empty-state"><div className="empty-icon"><Activity size={30}/></div><strong>Il viewer 3D è pronto</strong><span>Carica un video per visualizzare la ricostruzione del movimento.</span></div>}
+          {data && <div className="viewport-overlay">FRAME {String(frameIndex + 1).padStart(4, '0')} / {data.frameCount}</div>}
+        </div>
+        <div className="transport">
+          <div className="transport-top">
+            <div className="play-controls">
+              <button className="icon-button primary" disabled={!data} onClick={() => setPlaying(!playing)}>{playing ? <CirclePause size={21}/> : <CirclePlay size={21}/>}</button>
+              <button className="icon-button" disabled={!data} onClick={() => {setPlaying(false);setFrameIndex(0)}}><RotateCcw size={17}/></button>
+              <span className="timecode">{currentTime.toFixed(2)}s <i>/</i> {(data?.duration ?? 0).toFixed(2)}s</span>
+            </div>
+            <select value={speed} onChange={e => setSpeed(Number(e.target.value))} disabled={!data} aria-label="Playback speed">
+              <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option>
+            </select>
+          </div>
+          <input className="timeline" type="range" min="0" max={Math.max(0, (data?.frames.length ?? 1) - 1)} value={frameIndex} disabled={!data} onChange={e => {setPlaying(false);setFrameIndex(Number(e.target.value))}}/>
+          <div className="timeline-labels"><span>00:00</span><span>{data ? `${data.frameCount} frames` : 'Nessun video caricato'}</span><span>{(data?.duration ?? 0).toFixed(2)}s</span></div>
+        </div>
+      </section>
+    </section>
+  </main>
+}
