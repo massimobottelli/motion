@@ -26,13 +26,12 @@ from app.main import jobs
 def _seed_job(job_id: str, status: str = "completed",
               progress: int = 100, message: str = "",
               **extra: Any) -> None:
-    jobs[job_id] = {
-        "job_id": job_id,
-        "status": status,
-        "progress": progress,
-        "message": message,
-        **extra,
-    }
+    jobs.conn.execute(
+        "INSERT OR REPLACE INTO jobs (job_id, status, progress, message, video_path) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (job_id, status, progress, message, extra.get("video_path", "")),
+    )
+    jobs.conn.commit()
 
 
 class TestHealth:

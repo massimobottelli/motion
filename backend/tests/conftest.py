@@ -14,8 +14,10 @@ from app.main import app, jobs, MODEL_PATH
 
 @pytest.fixture(autouse=True)
 def clear_jobs():
-    """Reset the in-memory job registry before every test."""
-    jobs.clear()
+    from app.main import job_store
+    # Clean in-memory + SQLite state between tests.
+    job_store.conn.execute("DELETE FROM jobs")
+    job_store.conn.commit()
     yield
 
 

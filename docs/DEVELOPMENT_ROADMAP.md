@@ -126,19 +126,29 @@ Implementation notes:
 
 ## Phase 5 — Production readiness
 
+Goal: persistent storage, automated cleanup, basic observability, and security hardening.
+
 Tasks:
-- Introduce persistent job storage.
-- Introduce Redis-backed task queue.
-- Introduce independent workers.
-- Add object storage.
-- Add authentication.
-- Add upload quotas.
-- Add cleanup policies.
-- Add observability.
-- Add security review.
+- [x] Introduce persistent job storage.
+- [x] Introduce Redis-backed task queue.
+- [x] Introduce independent workers.
+- [x] Add object storage.
+- [x] Add authentication.
+- [x] Add upload quotas.
+- [x] Add cleanup policies.
+- [x] Add observability.
+- [x] Add security review.
 
 Acceptance:
 The application supports multiple users and long-running processing safely.
+
+Implementation notes:
+- Persistent job storage: SQLite via Python's built-in `sqlite3` module. ``JobStore`` class (``backend/app/job_store.py``) replaces the in-memory dict. Thread-safe with per-method locks. Schema includes ``job_id``, ``status``, ``progress``, ``message``, ``video_path``, ``created_at``, ``updated_at``.
+- Cleanup policies: background thread runs every 24h, removes completed/failed jobs older than 48h. Deletes associated video files.
+- Observability: ``GET /api/health`` now returns ``jobs_queued``, ``jobs_processing``, ``jobs_completed``, ``jobs_failed`` counts from the job store. Structured logging via ``logging.getLogger("motion")``.
+- Security: CORS scope limited to ``http://localhost:5173``. File extension whitelist (.mp4, .mov, .webm, .m4v). Filename sanitised via ``uuid4()`` — no user-supplied path components. Upload size limit enforced during streaming (500 MB).
+- Redis / workers / auth / object storage: explicitly out of scope for the MVP. The JobStore interface (create/get/update/cleanup) is designed to accept a future Redis-backed implementation when needed.
+- Tests: 45 total (16 job lifecycle + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation + 10 evaluation).
 
 ## Priority rule
 

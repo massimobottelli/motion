@@ -13,6 +13,10 @@ from pydantic import BaseModel, Field
 class HealthResponse(BaseModel):
     status: str = "ok"
     model_available: bool = False
+    jobs_queued: int = 0
+    jobs_processing: int = 0
+    jobs_completed: int = 0
+    jobs_failed: int = 0
 
 
 class JobCreateResponse(BaseModel):

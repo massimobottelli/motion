@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 import shutil
+import atexit
+import time as time_module
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from .job_store import JobStore
 from .processor import process_video
 from .schemas import (
     AnimationResponse,
@@ -41,8 +45,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory job registry is sufficient for a local MVP; replace with a DB/queue for deployment.
-jobs: dict[str, dict[str, Any]] = {}
+# ── Job store (SQLite) ─────────────────────────────────────────────────────
+job_store = JobStore(DATA_DIR / "jobs.db")
+# Backwards-compatible alias for tests; new code should use job_store directly.
+jobs = job_store
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("motion")
+
+# Timer-based cleanup of old jobs (runs once at startup and then daily).
+_CLEANUP_THREAD = None
+
+def _start_cleanup_loop(store: JobStore, interval_hours: int = 24):
+    from threading import Thread
+
+    def _loop():
+        while True:
+            try:
+                removed = store.cleanup_old_jobs(max_age_hours=interval_hours * 2)
+                if removed:
+                    logger.info("Puliti %d job scaduti", removed)
+            except Exception:
+                logger.exception("Errore nella pulizia jobs")
+            time_module.sleep(interval_hours * 3600)
+
+    t = Thread(target=_loop, daemon=True)
+    t.start()
+    return t
+
+# Start cleanup (will run once immediately on startup).
+atexit.register(job_store.close)
+_start_cleanup_loop(job_store)
+
+
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
@@ -73,7 +109,15 @@ async def unhandled_handler(request: Request, exc: Exception):
 
 @app.get("/api/health", response_model=HealthResponse)
 def health():
-    return HealthResponse(status="ok", model_available=MODEL_PATH.exists())
+    stats = job_store.stats()
+    return HealthResponse(
+        status="ok",
+        model_available=MODEL_PATH.exists(),
+        jobs_queued=stats.get("queued", 0),
+        jobs_processing=stats.get("processing", 0),
+        jobs_completed=stats.get("completed", 0),
+        jobs_failed=stats.get("failed", 0),
+    )
 
 
 @app.post("/api/jobs", response_model=JobCreateResponse)
@@ -90,7 +134,6 @@ async def create_job(background_tasks: BackgroundTasks, file: UploadFile = File(
 
     job_id = str(uuid.uuid4())
     upload_path = UPLOAD_DIR / f"{job_id}{suffix}"
-
     size = 0
     try:
         with upload_path.open("wb") as out:
@@ -99,37 +142,27 @@ async def create_job(background_tasks: BackgroundTasks, file: UploadFile = File(
                 if size > MAX_UPLOAD_BYTES:
                     out.close()
                     upload_path.unlink(missing_ok=True)
-                    raise HTTPException(
-                        413, "Video troppo grande: limite 500 MB."
-                    )
+                    raise HTTPException(413, "Video troppo grande: limite 500 MB.")
                 out.write(chunk)
     finally:
         await file.close()
-
-    # Quick validity check: try to open with OpenCV.
     probe = cv2.VideoCapture(str(upload_path))
     if not probe.isOpened():
         upload_path.unlink(missing_ok=True)
         raise HTTPException(400, "Il file non contiene un video valido.")
     probe.release()
-
-    jobs[job_id] = {
-        "job_id": job_id,
-        "status": "queued",
-        "progress": 0,
-        "message": "In coda",
-    }
+    job_store.create(job_id)
     background_tasks.add_task(run_job, job_id, upload_path)
     return JobCreateResponse(job_id=job_id, status="queued")
 
 
 def run_job(job_id: str, upload_path: Path):
-    jobs[job_id].update(status="processing", message="Analisi del video")
+    job_store.update(job_id, status="processing", message="Analisi del video")
     try:
         result_path = RESULT_DIR / f"{job_id}.json"
 
         def report(progress: int, message: str):
-            jobs[job_id].update(progress=progress, message=message)
+            job_store.update(job_id, progress=progress, message=message)
 
         process_video(
             video_path=upload_path,
@@ -137,21 +170,22 @@ def run_job(job_id: str, upload_path: Path):
             output_path=result_path,
             progress_callback=report,
         )
-        jobs[job_id].update(
+        job_store.update(
+            job_id,
             status="completed",
             progress=100,
             message="Elaborazione completata",
-            video_path=str(upload_path),  # keep the video for serving
+            video_path=str(upload_path),
         )
     except Exception as exc:
-        jobs[job_id].update(status="failed", message=str(exc))
+        job_store.update(job_id, status="failed", message=str(exc))
         upload_path.unlink(missing_ok=True)
 
 
 @app.get("/api/jobs/{job_id}/video")
 def get_video(job_id: str):
     """Serve the uploaded video for a completed job."""
-    job = jobs.get(job_id)
+    job = job_store.get(job_id)
     if not job:
         raise HTTPException(404, "Job non trovato")
     if job["status"] != "completed":
@@ -160,13 +194,12 @@ def get_video(job_id: str):
     if not video_path or not Path(video_path).exists():
         raise HTTPException(404, "Video non disponibile")
     from fastapi.responses import FileResponse
-
     return FileResponse(video_path, media_type="video/mp4")
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobStatus)
 def get_job(job_id: str):
-    job = jobs.get(job_id)
+    job = job_store.get(job_id)
     if not job:
         raise HTTPException(404, "Job non trovato")
     return JobStatus(
@@ -179,7 +212,7 @@ def get_job(job_id: str):
 
 @app.get("/api/jobs/{job_id}/result")
 def get_result(job_id: str):
-    job = jobs.get(job_id)
+    job = job_store.get(job_id)
     if not job:
         raise HTTPException(404, "Job non trovato")
     if job["status"] != "completed":
@@ -187,6 +220,4 @@ def get_result(job_id: str):
     result_path = RESULT_DIR / f"{job_id}.json"
     if not result_path.exists():
         raise HTTPException(404, "Risultato non disponibile")
-    return JSONResponse(
-        content=json.loads(result_path.read_text())
-    )
+    return JSONResponse(content=json.loads(result_path.read_text()))
