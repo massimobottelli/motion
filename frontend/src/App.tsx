@@ -16,7 +16,9 @@ function Skeleton({ data, frameIndex }: { data: AnimationData; frameIndex: numbe
     <group>
       {valid && data.bones.map(([a, b], i) => {
         const p1 = points[a], p2 = points[b]
-        if (!p1 || !p2 || p1.length < 3 || p2.length < 3) return null
+        if (!p1 || !p2 || p1.length < 4 || p2.length < 4) return null
+        const conf = Math.min(p1[3], p2[3])
+        if (conf < 0.05) return null  // skip bones where either joint is effectively missing
         const start: [number, number, number] = [p1[0], p1[1], p1[2]]
         const end: [number, number, number] = [p2[0], p2[1], p2[2]]
         const mid: [number, number, number] = [(start[0]+end[0])/2, (start[1]+end[1])/2, (start[2]+end[2])/2]
@@ -26,15 +28,22 @@ function Skeleton({ data, frameIndex }: { data: AnimationData; frameIndex: numbe
         const quaternion = new THREE.Quaternion()
         const vector = new THREE.Vector3(...direction).normalize()
         quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), vector)
+
+        // Opacity scales with the lower confidence of the two endpoints.
+        const opacity = 0.35 + conf * 0.65  // range ≈ [0.35, 1.0]
         return <mesh key={`bone-${i}`} position={mid} quaternion={quaternion}>
           <cylinderGeometry args={[0.012, 0.012, length, 8]} />
-          <meshStandardMaterial color="#9bd8ff" roughness={0.45} />
+          <meshStandardMaterial color="#9bd8ff" roughness={0.45} transparent opacity={opacity} />
         </mesh>
       })}
-      {valid && points.map((p, i) => p ? (
+      {valid && points.map((p, i) => p && p.length >= 4 ? (
         <mesh key={`joint-${i}`} position={[p[0], p[1], p[2]]}>
           <sphereGeometry args={[0.022, 10, 10]} />
-          <meshStandardMaterial color="#ffffff" />
+          <meshStandardMaterial
+            color="#ffffff"
+            transparent
+            opacity={0.25 + p[3] * 0.75}
+          />
         </mesh>
       ) : null)}
     </group>

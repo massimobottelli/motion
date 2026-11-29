@@ -46,17 +46,29 @@ Implementation notes:
 
 ## Phase 2 — Animation quality
 
+Goal: reduce visual discontinuities through temporal smoothing, missing-detection handling, real confidence values and coordinate normalisation.
+
 Tasks:
-- Add temporal smoothing.
-- Handle missing detections.
-- Handle low-confidence joints.
-- Add coordinate normalization.
-- Improve skeleton scale and positioning.
-- Improve frame interpolation.
-- Preserve original timestamps.
+- [x] Add temporal smoothing.
+- [x] Handle missing detections.
+- [x] Handle low-confidence joints.
+- [x] Add coordinate normalization.
+- [x] Improve skeleton scale and positioning.
+- [x] Improve frame interpolation.
+- [x] Preserve original timestamps.
 
 Acceptance:
 The animation has fewer visual discontinuities and can be inspected frame by frame.
+
+Implementation notes:
+- Temporal smoothing: `_smooth_joints_1d()` — centred moving average (window=3) on x/y/z per joint across frames. Uses numpy which was already a dependency.
+- Missing detections: `_interpolate_missing_frames()` — linear interpolation between nearest valid frames. Interpolated joints receive `confidence=0.0` (per AI_WORKFLOW.md §10).
+- Low-confidence joints: `_extract_confidence()` reads real per-joint visibility from `detection.pose_landmarks` (normalised image landmarks) instead of always-1.0 from world landmarks.
+- Coordinate normalisation: `_normalise_pose()` — divides all coordinates by median torso height (mid-hip to mid-shoulder distance), giving consistent scale across subjects.
+- Frame interpolation: unidirectional linear fill for start/end gaps; bidirectional for middle gaps. All interpolated frames marked with `confidence=0.0`.
+- Original timestamps: `time = frame_index / source_fps` (source video timestamp) replaces `time = sampled_index / output_fps`.
+- Frontend: `Skeleton` component reads joint[3] confidence; bones/joints with confidence < 0.05 are hidden; opacity scales with confidence (0.25–1.0 range).
+- Tests: 31 total (12 job lifecycle + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation).
 
 ## Phase 3 — User experience
 
