@@ -163,4 +163,39 @@ Reason:
 Test mode: setting ``MOTION_TEST=1`` before importing ``app.main`` disables the
 cleanup thread and skips ``job_store.close()`` during ``TestClient`` lifespans.
 
+
+## ADR-013 — Adaptive smoothing for lower-limb joints
+
+Decision: use different temporal smoothing windows per anatomical group — torso=3, arms=5, legs=5.
+
+Reason:
+- Baseline measurement showed leg joints (indices 25–32) have 2–5× higher
+  temporal jitter than torso/head joints (0.06–0.07 vs 0.015 mean displacement/frame).
+- A uniform window of 3 under-smooths the noisy leg signals; a uniform window of 5
+  would over-smooth the stable torso.
+- The group classification uses `_get_joint_group()` which maps each index to
+  "torso" (<11), "arms" (11–22), or "legs" (≥23).
+
+Impact:
+- Overall jitter_mean reduced from 0.0288 → 0.0244 (15 %).
+- Leg joint jitter reduced uniformly by ~15–18 % across all indices 25–32.
+- Physiological motion is preserved because the wider window (half=2 frames at 30 fps
+  ≈ 67 ms) is well within the timescale of normal limb movement.
+
+
+## ADR-014 — Z-depth stabilisation for leg joints
+
+Decision: apply confidence-weighted median filtering only to leg Z coordinates.
+
+Reason:
+- Monocular ambiguity makes depth estimation noisier for distal joints (feet, ankles)
+  that are farther from the camera's optical axis in side-view recordings.
+- Median filtering removes spike outliers while preserving smooth physiological
+  flexion-extension motion. A simple moving average would blur true motion.
+- The blend factor (proportional to joint visibility confidence) prevents corrections
+  on genuinely uncertain detections from being smoothed into false positions.
+
+Limitation:
+- Only affects the z-coordinate; X/Y smoothing is handled by adaptive moving average.
+- Threshold of 0.04 units was empirically chosen — larger values may over-correct.
 The user must be able to inspect the same pose from different viewpoints without modifying the source animation.

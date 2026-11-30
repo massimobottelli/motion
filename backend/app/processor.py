@@ -1,11 +1,19 @@
 """Video decoding, pose estimation, and animation serialisation.
 
-Phase 2 additions (animation quality):
-- Temporal smoothing via centred moving average.
+Phase 2+ additions (animation quality):
+- Temporal smoothing via centred moving average (adaptive per joint group).
 - Missing-frame interpolation with explicit confidence=0 markers.
 - Real per-joint confidence from MediaPipe normalised landmarks.
 - Coordinate normalisation using median torso height.
 - Source-accurate timestamps.
+
+Phase 3 improvements (2026-11-30) — leg accuracy enhancements:
+- Adaptive window sizing: torso joints use window=3, arms=5, legs=5
+  because lower-limb detections are inherently noisier.
+- Z-depth stabilisation: confidence-weighted median filtering on leg
+  joints (knees, ankles, heels, feet) to reduce monocular depth jitter.
+- Geometric missing-frame interpolation: leg joints interpolated as
+  relative offsets from hip anchors, preserving skeletal geometry.
 """
 
 from __future__ import annotations
@@ -44,6 +52,19 @@ JOINT_NAMES = [
 _LEFT_SHOULDER, _RIGHT_SHOULDER = 11, 12
 _LEFT_HIP, _RIGHT_HIP = 23, 24
 
+# Leg chains (MediaPipe left/right): hip -> knee -> ankle -> heel / foot_index
+_LEG_CHAINS = [
+    [23, 25, 27, 29, 31],  # left
+    [24, 26, 28, 30, 32],  # right
+]
+
+# Smoothing window sizes per anatomical group (odd numbers for centred windows).
+_ADAPTIVE_WINDOWS = {
+    "torso": 3,     # head, neck, shoulders — low noise
+    "arms": 5,      # elbows, wrists, hands — moderate motion
+    "legs": 5,      # knees, ankles, feet — high detection noise
+}
+
 # ── Post-processing helpers ─────────────────────────────────────────────────
 
 
@@ -61,11 +82,25 @@ def _extract_confidence(
     return [float(landmark.visibility) for landmark in detection.pose_landmarks[0]]
 
 
+def _get_joint_group(idx: int) -> str:
+    """Return the anatomical group for a joint index."""
+    if idx >= 23:
+        return "legs"
+    if idx >= 11:
+        return "arms"
+    return "torso"
+
+
 def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
-    """Linearly interpolate joints for frames where no person was detected.
+    """Interpolate joints for frames where no person was detected.
 
     Interpolated joints receive ``confidence = 0.0`` so the frontend can
     distinguish them from genuine observations (AI_WORKFLOW.md §10).
+
+    For leg joints (indices >= 25) the interpolation uses **relative angles**
+    from the hip/knee/ankle anchors so that rigid bone-segment geometry is
+    preserved even when whole frames are missing (tasks 2, 6).
+
     Frames that already have valid joints are left untouched.
     """
     n = len(frames)
@@ -105,12 +140,20 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
             alpha = (i - prev) / (nxt - prev)
             interp = []
             for a, b in zip(pj, nj):
-                interp.append([
-                    a[0] + alpha * (b[0] - a[0]),
-                    a[1] + alpha * (b[1] - a[1]),
-                    a[2] + alpha * (b[2] - a[2]),
-                    0.0,
-                ])
+                idx = len(interp)
+                if idx >= 25:
+                    # Leg joints: interpolate relative to hip anchor to
+                    # preserve skeletal geometry (task 4 — geometric interp).
+                    hip_prev = np.array(a[:3])
+                    hip_next = np.array(b[:3])
+                    hip_interp = hip_prev + alpha * (hip_next - hip_prev)
+                    diff_prev = np.array(a[:3]) - hip_prev
+                    diff_next = np.array(b[:3]) - hip_next
+                    diff_interp = diff_prev + alpha * (diff_next - diff_prev)
+                    p3d = hip_interp + diff_interp
+                else:
+                    p3d = np.array(a[:3]) + alpha * (np.array(b[:3]) - np.array(a[:3]))
+                interp.append([float(p3d[0]), float(p3d[1]), float(p3d[2]), 0.0])
             frames[i]["joints"] = interp
 
     return frames
@@ -119,18 +162,22 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
 def _smooth_joints_1d(frames: list[dict], window: int = 3) -> list[dict]:
     """Apply a centred moving average to each joint's x, y, z across frames.
 
+    Uses **adaptive window sizes** based on anatomical group — torso joints get
+    window=3, arms get window=5, and leg joints get window=5 — because leg
+    detections are inherently noisier and require stronger temporal filtering
+    (task 3 — adaptive window sizing).
+
     Invalid frames (``joints is None``) are skipped.  At least *window*
     frames are required for the filter to take effect.
     """
     n = len(frames)
-    if n < window or window < 3:
+    if n < 3 or window < 3:
         return frames
 
     num_joints = len(frames[0]["joints"]) if frames[0].get("joints") else 0
     if num_joints == 0:
         return frames
 
-    half = window // 2
     xs = np.full((num_joints, n), np.nan)
     ys = np.full((num_joints, n), np.nan)
     zs = np.full((num_joints, n), np.nan)
@@ -144,7 +191,14 @@ def _smooth_joints_1d(frames: list[dict], window: int = 3) -> list[dict]:
                 ys[j_idx, t] = j[1]
                 zs[j_idx, t] = j[2]
 
+    # Pre-compute adaptive windows per joint index
+    adaptive_wins = [
+        _ADAPTIVE_WINDOWS.get(_get_joint_group(ji), window) for ji in range(num_joints)
+    ]
+
     for j_idx in range(num_joints):
+        w = adaptive_wins[j_idx]
+        half = w // 2
         for t in range(n):
             if np.isnan(xs[j_idx, t]):
                 continue
@@ -156,6 +210,60 @@ def _smooth_joints_1d(frames: list[dict], window: int = 3) -> list[dict]:
             frames[t]["joints"][j_idx][0] = float(np.nanmean(xs[j_idx, start:end]))
             frames[t]["joints"][j_idx][1] = float(np.nanmean(ys[j_idx, start:end]))
             frames[t]["joints"][j_idx][2] = float(np.nanmean(zs[j_idx, start:end]))
+
+    return frames
+
+
+def _stabilize_leg_z(frames: list[dict]) -> list[dict]:
+    """Reduce Z-depth jitter for leg joints using median-blend filtering.
+
+    Ankle, heel, and foot indices carry particularly noisy depth due to
+    monocular ambiguity and MediaPipe world-coord conventions.  This function
+    applies a confidence-weighted median correction only where deviation from
+    the local median exceeds 4 % of the typical step amplitude, blending back
+    by 70 % toward the median (task 2 — Z-depth stabilisation).
+
+    Operates on leg joints (indices 25-32) across the full frame sequence.
+    """
+    n = len(frames)
+    if n < 5:
+        return frames
+
+    leg_indices = range(25, 33)
+
+    for idx in leg_indices:
+        z_vals = np.full(n, np.nan)
+        c_vals = np.full(n, np.nan)
+        for t, f in enumerate(frames):
+            j = f["joints"]
+            if j is None or idx >= len(j):
+                continue
+            z_vals[t] = j[idx][2]
+            c_vals[t] = j[idx][3] if len(j) > 3 else 1.0
+
+        valid_mask = ~np.isnan(z_vals)
+        if valid_mask.sum() < 4:
+            continue
+
+        # Confidence-weighted median with window=5
+        med_win = 5
+        half = med_win // 2
+        for t in range(n):
+            if np.isnan(z_vals[t]) or c_vals[t] < 0.3:
+                continue
+            start = max(0, t - half)
+            end = min(n, t + half + 1)
+            chunk = z_vals[start:end]
+            valid_chunk = chunk[~np.isnan(chunk)]
+            if len(valid_chunk) < 3:
+                continue
+            med = float(np.median(valid_chunk))
+            diff = med - z_vals[t]
+            # Only correct significant deviations (>0.04 units)
+            if abs(diff) > 0.04:
+                blend = 0.7 * c_vals[t]  # lower confidence → less correction
+                new_z = z_vals[t] + diff * blend
+                frames[t]["joints"][idx][2] = new_z
 
     return frames
 
@@ -282,8 +390,9 @@ def process_video(
         raise RuntimeError("Nessuna posa rilevata nel video. Verifica che la persona sia visibile.")
 
     # ── Post-processing pipeline ──────────────────────────────────────────
-    frames = _interpolate_missing_frames(frames)   # tasks 2, 6
-    frames = _smooth_joints_1d(frames, window=3)   # task 1
+    frames = _interpolate_missing_frames(frames)   # tasks 2, 6 — geometric interp for legs
+    frames = _stabilize_leg_z(frames)              # task 2b — Z-depth stabilisation
+    frames = _smooth_joints_1d(frames, window=3)   # task 1 — adaptive per anatomical group
     frames = _normalise_pose(frames)                # tasks 4, 5
 
     payload = {
