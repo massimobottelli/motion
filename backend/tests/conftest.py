@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+# ── Test-mode guard ────────────────────────────────────────────────────────
+# Set MOTION_TEST before importing app.main so the lifespan skips the
+# background cleanup thread.  This must be here, *before* the import below.
+import os
+
+os.environ["MOTION_TEST"] = "1"
+
 import json
 from pathlib import Path
 from typing import Any, Generator
@@ -15,7 +22,7 @@ from app.main import app, jobs, MODEL_PATH
 @pytest.fixture(autouse=True)
 def clear_jobs():
     from app.main import job_store
-    # Clean in-memory + SQLite state between tests.
+    # Clean state between tests.
     job_store.conn.execute("DELETE FROM jobs")
     job_store.conn.commit()
     yield

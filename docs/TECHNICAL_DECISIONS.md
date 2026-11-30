@@ -119,4 +119,48 @@ Decision: animation coordinates must remain independent of camera controls.
 
 Camera transformations are visualization-only.
 
+
+## ADR-011 — Reentrant lock for JobStore
+
+Decision: ``JobStore`` uses ``threading.RLock`` (reentrant) instead of ``threading.Lock``.
+
+Reason:
+- The public ``create()`` method calls ``self.get(job_id)`` internally to return
+  the inserted row. With a non-reentrant ``Lock`` this caused a self-deadlock on
+  every first upload request, which blocked the HTTP threadpool permanently.
+- A private ``_get_row()`` helper is used under lock so that if ``get()`` or any
+  other public method is ever re-used inside locked sections, it will not deadlock.
+- ``RLock`` is a safety net; the preferred discipline is to avoid calling public
+  methods from within a locked section.
+
+Limitation:
+- ``RLock`` only prevents self-deadlocks on the same thread. If two threads
+  acquire the lock in different order they can still dead-lock. Since the server
+  uses a single worker process this is acceptable for the MVP.
+
+Impact:
+- Restores reliable job creation under concurrent load.
+- New test suite ``test_job_store.py`` validates deadlock freedom via 10 parallel
+  creates and create→get chain tests.
+
+
+## ADR-012 — FastAPI lifespan for lifecycle management
+
+Decision: move all module-level side-effects (job-store reset, cleanup-thread
+startup, ``atexit`` registration) into a ``@asynccontextmanager lifespan``.
+
+Reason:
+- Module-level imports run at import time, *before* ``uvicorn --reload`` has created
+  the listening socket. Side-effects there could trigger before the server is ready
+  to accept requests.
+- On shutdown, orphan worker processes left by ``kill -9`` or reloader crashes would
+  keep file locks and hold the TCP port bound indefinitely (because the reloader
+  parent inherits the socket fd).
+- A lifespan ensures clean startup/shutdown sequencing: cleanup thread starts after
+  the app is fully initialised, and joins cleanly on shutdown with ``threading.Event``
+  signal.
+
+Test mode: setting ``MOTION_TEST=1`` before importing ``app.main`` disables the
+cleanup thread and skips ``job_store.close()`` during ``TestClient`` lifespans.
+
 The user must be able to inspect the same pose from different viewpoints without modifying the source animation.

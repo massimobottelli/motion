@@ -143,12 +143,14 @@ Acceptance:
 The application supports multiple users and long-running processing safely.
 
 Implementation notes:
-- Persistent job storage: SQLite via Python's built-in `sqlite3` module. ``JobStore`` class (``backend/app/job_store.py``) replaces the in-memory dict. Thread-safe with per-method locks. Schema includes ``job_id``, ``status``, ``progress``, ``message``, ``video_path``, ``created_at``, ``updated_at``.
-- Cleanup policies: background thread runs every 24h, removes completed/failed jobs older than 48h. Deletes associated video files.
+- Persistent job storage: SQLite via Python's built-in ``sqlite3`` module. ``JobStore`` class (``backend/app/job_store.py``) replaces the in-memory dict. Thread-safe with ``threading.RLock`` (reentrant). Schema includes ``job_id``, ``status``, ``progress``, ``message``, ``video_path``, ``created_at``, ``updated_at``.
+- Deadlock fix (2026-11-30): The original ``create()`` held ``self._lock`` and called ``self.get(job_id)``, which tried to acquire the same non-reentrant ``threading.Lock`` → self-deadlock guaranteed on first upload. Fix: replaced ``Lock`` with ``RLock`` and extracted a private ``_get_row()`` helper so ``create()`` queries without re-lock contention. Added ``test_job_store.py`` (7 tests) covering concurrent creates and create→get chains under load.
+- Cleanup policies: background thread runs every 24h via ``threading.Event`` for clean shutdown. Moved from module-level import into FastAPI ``@asynccontextmanager lifespan`` to prevent orphaned threads from holding locks or keeping port 8000 bound after ``kill -9``. Removes completed/failed jobs older than 48h. Deletes associated video files.
 - Observability: ``GET /api/health`` now returns ``jobs_queued``, ``jobs_processing``, ``jobs_completed``, ``jobs_failed`` counts from the job store. Structured logging via ``logging.getLogger("motion")``.
 - Security: CORS scope limited to ``http://localhost:5173``. File extension whitelist (.mp4, .mov, .webm, .m4v). Filename sanitised via ``uuid4()`` — no user-supplied path components. Upload size limit enforced during streaming (500 MB).
+- Lifespan lifecycle: job startup/shutdown moved from module-level side-effects into ``@asynccontextmanager lifespan`` (``main.py``). Crash recovery (reset stuck processing jobs) runs at each restart. Background cleanup thread is stoppable via ``threading.Event``. Test environment guard (``conftest.py`` sets ``MOTION_TEST=1`` before importing ``app.main``) disables the cleanup thread and skips ``job_store.close()`` during ``TestClient`` lifespans to prevent cross-test interference.
 - Redis / workers / auth / object storage: explicitly out of scope for the MVP. The JobStore interface (create/get/update/cleanup) is designed to accept a future Redis-backed implementation when needed.
-- Tests: 45 total (16 job lifecycle + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation + 10 evaluation).
+- Tests: 52 total (16 job lifecycle + 7 job store deadlock prevention + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation + 10 evaluation).
 
 ## Priority rule
 

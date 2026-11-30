@@ -131,7 +131,7 @@ start_servers() {
   else
     info "Avvio backend …"
     cd "$SCRIPT_DIR/backend"
-    nohup "$UVICORN" app.main:app --reload --host 0.0.0.0 --port 8000 > "$BACKEND_LOG" 2>&1 &
+    nohup "$UVICORN" app.main:app --reload --reload-dir app --host 0.0.0.0 --port 8000 > "$BACKEND_LOG" 2>&1 &
     BACKEND_PID=$!
     cd "$SCRIPT_DIR"
     pass "Backend avviato (PID $BACKEND_PID) — log: $BACKEND_LOG"

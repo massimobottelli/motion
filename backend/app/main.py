@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import uuid
-import shutil
-import atexit
+import signal
+import threading
 import time as time_module
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,16 +27,90 @@ from .schemas import (
     JobStatus,
 )
 
+import os
+
+_TESTING = os.getenv("MOTION_TEST") == "1"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("motion")
+
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 RESULT_DIR = DATA_DIR / "results"
 MODEL_PATH = BASE_DIR / "models" / "pose_landmarker_lite.task"
 
-for directory in (UPLOAD_DIR, RESULT_DIR):
-    directory.mkdir(parents=True, exist_ok=True)
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
-app = FastAPI(title="Motion Reconstruction API", version="0.1.0")
+# ── Job store (SQLite) ─────────────────────────────────────────────────────
+job_store = JobStore(DATA_DIR / "jobs.db")
+# Backwards-compatible alias for tests; new code should use job_store directly.
+jobs = job_store
+
+
+def _reset_stuck_jobs() -> None:
+    """Mark jobs stuck in ``processing`` as ``failed`` (worker crash recovery)."""
+    with job_store._lock:
+        cursor = job_store.conn.execute(
+            "UPDATE jobs SET status='failed', "
+            "message='Server riavviato durante elaborazione' "
+            "WHERE status='processing'"
+        )
+        count = cursor.rowcount
+        job_store.conn.commit()
+    if count:
+        logger.warning("Reset %d job bloccati in 'processing' → 'failed'", count)
+
+
+def _cleanup_thread(stop_event: threading.Event, interval_hours: int = 24) -> None:
+    """Background thread that periodically cleans up completed/failed jobs."""
+    while not stop_event.wait(timeout=interval_hours * 3600):
+        # Run first iteration quickly, then every ``interval_hours`` hours.
+        try:
+            removed = job_store.cleanup_old_jobs(max_age_hours=interval_hours * 2)
+            if removed:
+                logger.info("Puliti %d job scaduti", removed)
+        except Exception:
+            logger.exception("Errore nella pulizia jobs")
+
+
+# Global reference so shutdown can join the thread.
+_cleanup_stop = threading.Event()
+_cleanup_thread_ref: threading.Thread | None = None
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    global _cleanup_thread_ref
+
+    # ── Startup ────────────────────────────────────────────────────────────
+    for directory in (UPLOAD_DIR, RESULT_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    _reset_stuck_jobs()
+
+    if not _TESTING:
+        # Kick off the background cleanup thread (disabled in test env).
+        _cleanup_stop.clear()
+        _cleanup_thread_ref = threading.Thread(target=_cleanup_thread, args=(_cleanup_stop,), daemon=True)
+        _cleanup_thread_ref.start()
+
+    logger.info(f"Application startup complete.{' (test mode)' if _TESTING else ''}")
+
+    yield
+
+    # ── Shutdown ───────────────────────────────────────────────────────────
+    if not _TESTING:
+        _cleanup_stop.set()
+        if _cleanup_thread_ref is not None:
+            _cleanup_thread_ref.join(timeout=5)
+            _cleanup_thread_ref = None
+        job_store.close()
+    logger.info("Application shutdown complete.")
+
+
+app = FastAPI(title="Motion Reconstruction API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -44,44 +118,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# ── Job store (SQLite) ─────────────────────────────────────────────────────
-job_store = JobStore(DATA_DIR / "jobs.db")
-# Backwards-compatible alias for tests; new code should use job_store directly.
-jobs = job_store
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logger = logging.getLogger("motion")
-
-# Timer-based cleanup of old jobs (runs once at startup and then daily).
-_CLEANUP_THREAD = None
-
-def _start_cleanup_loop(store: JobStore, interval_hours: int = 24):
-    from threading import Thread
-
-    def _loop():
-        while True:
-            try:
-                removed = store.cleanup_old_jobs(max_age_hours=interval_hours * 2)
-                if removed:
-                    logger.info("Puliti %d job scaduti", removed)
-            except Exception:
-                logger.exception("Errore nella pulizia jobs")
-            time_module.sleep(interval_hours * 3600)
-
-    t = Thread(target=_loop, daemon=True)
-    t.start()
-    return t
-
-# Start cleanup (will run once immediately on startup).
-atexit.register(job_store.close)
-_start_cleanup_loop(job_store)
-
-
-ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
-MAX_UPLOAD_BYTES = 500 * 1024 * 1024
-
-ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
-MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
 # ── Exception handlers ─────────────────────────────────────────────────────
 
