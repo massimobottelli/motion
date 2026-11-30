@@ -95,6 +95,12 @@ Response:
 }
 ```
 
+Each frame may also carry an optional `landmarks2d` field:
+`[[x, y, visibility], ...]` image-space triples (origin top-left,
+x right, y down, values in [0, 1]) used by the frontend to draw the
+skeleton overlay on the original video preview. See
+`docs/DATA_MODEL.md` §5.1 for the full convention.
+
 ## 5. Error response
 
 Expected error structure:
@@ -124,3 +130,4 @@ Potential future additions:
 - GET /api/jobs/{job_id}/metadata
 
 These endpoints are not part of the current MVP.
+

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { Canvas } from '@react-three/fiber'
 import * as THREE from 'three'
 import { Grid, OrbitControls } from '@react-three/drei'
@@ -76,6 +76,87 @@ function Viewer({ data, frameIndex, initialTarget, cameraKey, cameraPreset }: {
     <Skeleton data={data} frameIndex={frameIndex} />
     <OrbitControls makeDefault enableDamping target={initialTarget} />
   </Canvas>
+}
+
+function VideoOverlay({ data, frameIndex, videoRef }: {
+  data: AnimationData;
+  frameIndex: number;
+  videoRef: RefObject<HTMLVideoElement | null>;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    const video = videoRef.current
+    if (!canvas || !video) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const draw = () => {
+      const parent = canvas.parentElement
+      if (!parent) return
+      const cw = parent.clientWidth
+      const ch = parent.clientHeight
+      if (cw === 0 || ch === 0) return
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw
+        canvas.height = ch
+      }
+      ctx.clearRect(0, 0, cw, ch)
+
+      const vw = video.videoWidth
+      const vh = video.videoHeight
+      const lms = data.frames[frameIndex]?.landmarks2d
+      if (!vw || !vh || !lms || lms.length === 0) return
+
+      // object-fit: contain — map normalised coords onto the displayed video rect.
+      const scale = Math.min(cw / vw, ch / vh)
+      const drawW = vw * scale
+      const drawH = vh * scale
+      const offX = (cw - drawW) / 2
+      const offY = (ch - drawH) / 2
+      const px = (x: number) => offX + x * drawW
+      const py = (y: number) => offY + y * drawH
+
+      // Bones first (under the joints).
+      ctx.lineWidth = Math.max(1.5, drawW * 0.004)
+      ctx.strokeStyle = '#9bd8ff'
+      ctx.lineCap = 'round'
+      for (const [a, b] of data.bones) {
+        const pa = lms[a], pb = lms[b]
+        if (!pa || !pb || pa.length < 3 || pb.length < 3) continue
+        const conf = Math.min(pa[2], pb[2])
+        if (conf < 0.05) continue  // skip bones where either joint is missing
+        ctx.globalAlpha = 0.35 + conf * 0.65
+        ctx.beginPath()
+        ctx.moveTo(px(pa[0]), py(pa[1]))
+        ctx.lineTo(px(pb[0]), py(pb[1]))
+        ctx.stroke()
+      }
+
+      // Joints on top.
+      const radius = Math.max(2, drawW * 0.006)
+      ctx.fillStyle = '#ffffff'
+      for (const p of lms) {
+        if (!p || p.length < 3 || p[2] <= 0.05) continue
+        ctx.globalAlpha = 0.25 + p[2] * 0.75
+        ctx.beginPath()
+        ctx.arc(px(p[0]), py(p[1]), radius, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.globalAlpha = 1
+    }
+
+    draw()
+    video.addEventListener('loadedmetadata', draw)
+    window.addEventListener('resize', draw)
+    return () => {
+      video.removeEventListener('loadedmetadata', draw)
+      window.removeEventListener('resize', draw)
+    }
+  }, [data, frameIndex, videoRef])
+
+  return <canvas ref={canvasRef} className="video-overlay-canvas" aria-hidden="true"/>
 }
 
 function computeSkeletonBounds(data: AnimationData): {
@@ -266,7 +347,10 @@ export default function App() {
             {data ? <Viewer data={data} frameIndex={frameIndex} initialTarget={initialTarget} cameraKey={cameraKey} cameraPreset={cameraPreset}/> : <div className="empty-state"><div className="empty-icon"><Activity size={30}/></div><strong>Il viewer 3D è pronto</strong><span>Carica un video per visualizzare la ricostruzione del movimento.</span></div>}
             {data && <div className="viewport-overlay">FRAME {String(frameIndex + 1).padStart(4, '0')} / {data.frameCount}</div>}
           </div>
-          {videoUrl && showVideo && <div className="video-panel"><video ref={videoRef} src={videoUrl} muted playsInline style={{width:'100%',height:'100%'}} controls={false} aria-label="Original video playback"/></div>}
+          {videoUrl && showVideo && <div className="video-panel">
+            <video ref={videoRef} src={videoUrl} muted playsInline style={{width:'100%',height:'100%'}} controls={false} aria-label="Original video playback"/>
+            {data && <VideoOverlay data={data} frameIndex={frameIndex} videoRef={videoRef}/>}
+          </div>}
         </div>
         <div className="transport">
           <div className="transport-top">

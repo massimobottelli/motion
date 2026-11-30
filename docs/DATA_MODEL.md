@@ -79,6 +79,7 @@ Every frame contains:
 - Joint coordinates.
 - Confidence values.
 - Detection state.
+- Optional 2-D overlay landmarks (`landmarks2d`, see §5.1).
 
 Example:
 
@@ -88,6 +89,10 @@ Example:
   "joints": [
     [0.1, 1.2, 0.0, 0.98],
     [0.2, 1.1, 0.1, 0.95]
+  ],
+  "landmarks2d": [
+    [0.35, 0.28, 0.98],
+    [0.36, 0.30, 0.95]
   ]
 }
 ```
@@ -95,6 +100,36 @@ Example:
 A missing pose must be represented explicitly.
 
 Do not silently substitute zero coordinates for undetected joints.
+
+### 5.1 `landmarks2d` — image-space overlay coordinates
+
+`landmarks2d` carries MediaPipe *normalised* image landmarks used to draw
+the skeleton overlay on the original video preview:
+
+- Format per joint: `[x, y, visibility]`.
+- `x`: horizontal, normalised to the video width, `[0, 1]`.
+- `y`: vertical, normalised to the video height, `[0, 1]`.
+- Origin: top-left corner of the video frame.
+- `visibility`: the same MediaPipe visibility value used for the
+  corresponding 3-D joint confidence.
+
+Coordinate convention (differs from the viewer convention — documented
+explicitly per AGENTS.md):
+
+| Field       | Viewer (`joints`)          | Overlay (`landmarks2d`) |
+|-------------|----------------------------|-------------------------|
+| Origin      | Subject hip (metric)       | Video frame top-left    |
+| Y direction | Up                         | Down                    |
+| Units       | Normalised by torso height  | Normalised image size   |
+| Confidence  | Index 3                    | Index 2 (visibility)    |
+
+Rules:
+
+- `landmarks2d` is optional and backward compatible; older payloads
+  simply omit it.
+- Frames without a detection have `landmarks2d: null`.
+- Interpolated `landmarks2d` carry `visibility = 0.0` and are hidden by
+  the frontend overlay (same policy as 3-D joints).
 
 ## 6. Coordinate conventions
 
@@ -105,6 +140,9 @@ Viewer coordinates:
 - Z positive: toward viewer.
 
 The backend must normalize all pose data before serialization.
+
+The `landmarks2d` overlay field uses a separate image-space convention
+(see §5.1). The two conventions must never be conflated.
 
 ## 7. Temporal conventions
 
@@ -143,3 +181,4 @@ Potential future fields:
 - Processing configuration.
 
 These fields must not be assumed to exist in version 1.0.
+

@@ -34,6 +34,9 @@ class JobStatus(BaseModel):
 class FrameData(BaseModel):
     time: float = Field(ge=0)
     joints: list[list[float]] | None = None
+    # Optional per-frame image-space landmarks [x, y, visibility] for the
+    # video overlay (x right, y down, origin top-left, values in [0, 1]).
+    landmarks2d: list[list[float]] | None = None
 
 
 class AnimationResponse(BaseModel):

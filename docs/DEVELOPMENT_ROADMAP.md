@@ -105,17 +105,19 @@ Tasks:
 - [x] Adaptive smoothing window sizes per anatomical group (torso=3, arms=5, legs=5).
 - [x] Z-depth stabilisation via confidence-weighted median filtering on leg joints.
 - [x] Geometric missing-frame interpolation for leg joints using hip-relative offsets.
+- [x] Draw skeleton overlay (joints + bones) on the original video preview.
 
 Acceptance:
-Leg joint jitter reduced by ~15–18% across all lower-limb joints while preserving physiological motion patterns.
+Leg joint jitter reduced by ~15–18% across all lower-limb joints while preserving physiological motion patterns. The video preview shows the detected skeleton aligned with the person.
 
 Implementation notes:
 - `_ADAPTIVE_WINDOWS` dict in `backend/app/processor.py` maps anatomical groups to odd-numbered smoothing windows. The `_get_joint_group()` helper classifies each joint index.
 - `_smooth_joints_1d()` now looks up the adaptive window per-joint instead of using a single global window.
 - `_stabilize_leg_z()` applies a confidence-weighted median filter (window=5) only to ankle/heel/foot indices (25–32). Corrections exceed a 0.04-unit threshold; blend factor is proportional to joint confidence.
 - Missing-frame interpolation (`_interpolate_missing_frames`) uses relative hip-based offsets for leg joints ≥ 25 during cross-frame interpolation, preserving skeletal geometry.
+- Video overlay: each frame now carries an optional `landmarks2d` field (`[x, y, visibility]` normalised image-space triples) serialised from MediaPipe `pose_landmarks`. `schemas.py` `FrameData` and `frontend/src/types.ts` were updated accordingly. The frontend `VideoOverlay` component (App.tsx) draws bones and joints on a `<canvas>` positioned over the `<video>` element, with `object-fit: contain` mapping, alpha scaled by visibility, and joints/bones with visibility < 0.05 hidden (same policy as the 3-D viewer). Interpolated frames carry visibility = 0.0 and are therefore hidden in the overlay. Coordinate convention documented in `docs/DATA_MODEL.md` §5.1.
 - Measured results (sample.mov, 327 frames): overall jitter_mean drops from 0.0288 → 0.0244 (15 %); individual leg joints see 15–18 % reduction. Depth stability improves modestly (~2 %) since most Z-variance comes from torso/head joints.
-
+- Tests: 55 total (16 job lifecycle + 7 job store deadlock prevention + 5 bone topology + 4 animation schema + 8 interpolation incl. 3 new landmarks2d tests + 3 smoothing + 2 normalisation + 10 evaluation). Verified E2E in the browser: overlay canvas present, 2 700+ pixels drawn, redraws on frame change.
 
 ## Phase 4 — Reconstruction improvements
 
@@ -171,7 +173,7 @@ Implementation notes:
 - Security: CORS scope limited to ``http://localhost:5173``. File extension whitelist (.mp4, .mov, .webm, .m4v). Filename sanitised via ``uuid4()`` — no user-supplied path components. Upload size limit enforced during streaming (500 MB).
 - Lifespan lifecycle: job startup/shutdown moved from module-level side-effects into ``@asynccontextmanager lifespan`` (``main.py``). Crash recovery (reset stuck processing jobs) runs at each restart. Background cleanup thread is stoppable via ``threading.Event``. Test environment guard (``conftest.py`` sets ``MOTION_TEST=1`` before importing ``app.main``) disables the cleanup thread and skips ``job_store.close()`` during ``TestClient`` lifespans to prevent cross-test interference.
 - Redis / workers / auth / object storage: explicitly out of scope for the MVP. The JobStore interface (create/get/update/cleanup) is designed to accept a future Redis-backed implementation when needed.
-- Tests: 52 total (16 job lifecycle + 7 job store deadlock prevention + 5 bone topology + 4 animation schema + 5 interpolation + 3 smoothing + 2 normalisation + 10 evaluation).
+- Tests: 55 total (16 job lifecycle + 7 job store deadlock prevention + 5 bone topology + 4 animation schema + 8 interpolation incl. 3 new landmarks2d tests + 3 smoothing + 2 normalisation + 10 evaluation).
 
 ## Priority rule
 

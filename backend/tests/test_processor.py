@@ -132,6 +132,45 @@ class TestInterpolation:
 
     def test_all_missing_returns_unchanged(self):
         frames = self.make_frames(3, [0, 1, 2])
+
+    def test_interpolates_landmarks2d_middle_gap(self):
+        """landmarks2d must be interpolated like joints, conf zeroed."""
+        frames = [
+            {"time": 0.0, "joints": [[0.0, 0.0, 0.0, 0.9]], "landmarks2d": [[0.1, 0.1, 0.9]]},
+            {"time": 1.0, "joints": None, "landmarks2d": None},
+            {"time": 2.0, "joints": [[2.0, 2.0, 2.0, 0.9]], "landmarks2d": [[0.3, 0.3, 0.9]]},
+        ]
+        result = _interpolate_missing_frames(frames)
+        lm = result[1]["landmarks2d"]
+        assert lm is not None
+        assert lm[0][0] == pytest.approx(0.2)  # midpoint x
+        assert lm[0][1] == pytest.approx(0.2)  # midpoint y
+        assert lm[0][2] == 0.0                 # interpolated visibility = 0
+
+    def test_interpolates_landmarks2d_start_gap(self):
+        """Start gap copies the first valid frame, conf zeroed."""
+        frames = [
+            {"time": 0.0, "joints": None, "landmarks2d": None},
+            {"time": 1.0, "joints": [[1.0, 1.0, 1.0, 0.9]], "landmarks2d": [[0.4, 0.4, 0.9]]},
+        ]
+        result = _interpolate_missing_frames(frames)
+        lm = result[0]["landmarks2d"]
+        assert lm is not None
+        assert lm[0][0] == pytest.approx(0.4)
+        assert lm[0][2] == 0.0
+
+    def test_frames_without_landmarks2d_still_interpolate(self):
+        """Backwards compatibility: frames without landmarks2d interpolate joints."""
+        frames = [
+            {"time": 0.0, "joints": [[0.0, 0.0, 0.0, 1.0]]},
+            {"time": 1.0, "joints": None},
+            {"time": 2.0, "joints": [[2.0, 2.0, 2.0, 1.0]]},
+        ]
+        result = _interpolate_missing_frames(frames)
+        assert result[1]["joints"] is not None
+        assert result[1]["landmarks2d"] is None
+
+
 class TestSmoothing:
     """Test _smooth_joints_1d()."""
 

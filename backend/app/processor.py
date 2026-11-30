@@ -14,6 +14,12 @@ Phase 3 improvements (2026-11-30) — leg accuracy enhancements:
   joints (knees, ankles, heels, feet) to reduce monocular depth jitter.
 - Geometric missing-frame interpolation: leg joints interpolated as
   relative offsets from hip anchors, preserving skeletal geometry.
+
+Overlay additions (2026-11-30) — video preview skeleton:
+- ``landmarks2d`` per frame: [x, y, visibility] triples in normalised
+  image space (origin top-left, x right, y down, values in [0, 1]).
+  Used by the frontend to draw joints/bones over the original video.
+  Interpolated frames carry visibility = 0.0 (AI_WORKFLOW.md §10).
 """
 
 from __future__ import annotations
@@ -91,6 +97,31 @@ def _get_joint_group(idx: int) -> str:
     return "torso"
 
 
+def _zero_conf_copy(src: list[list[float]] | None) -> list[list[float]] | None:
+    """Deep-copy a pose list, replacing the trailing confidence with 0.0."""
+    if src is None:
+        return None
+    return [[*point[:-1], 0.0] if len(point) >= 1 else list(point) for point in src]
+
+
+def _lerp_pose(
+    pa: list[list[float]], pb: list[list[float]], alpha: float
+) -> list[list[float]]:
+    """Linearly interpolate two pose lists; confidence is set to 0.0.
+
+    ``pa``/``pb`` are per-joint lists of ``[x, y, (z,) visibility]``.  All
+    coordinates except the trailing confidence are interpolated; the
+    resulting confidence is always 0.0 so the frontend can distinguish
+    interpolated joints from genuine observations (AI_WORKFLOW.md §10).
+    """
+    out: list[list[float]] = []
+    for a, b in zip(pa, pb):
+        n = min(len(a), len(b)) - 1  # number of coordinate components
+        coords = [a[k] + alpha * (b[k] - a[k]) for k in range(n)]
+        out.append([*coords, 0.0])
+    return out
+
+
 def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
     """Interpolate joints for frames where no person was detected.
 
@@ -101,6 +132,10 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
     from the hip/knee/ankle anchors so that rigid bone-segment geometry is
     preserved even when whole frames are missing (tasks 2, 6).
 
+    When ``landmarks2d`` (image-space overlay points) is present on the
+    neighbouring frames it is interpolated the same way so the video
+    overlay stays in sync with the 3D skeleton.
+
     Frames that already have valid joints are left untouched.
     """
     n = len(frames)
@@ -108,13 +143,16 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
     if not valid_idx or len(valid_idx) == n:
         return frames
 
+    def fill_copy(i: int, src_idx: int) -> None:
+        """Fill frame *i* from frame *src_idx* (copy, confidence zeroed)."""
+        src = frames[src_idx]
+        frames[i]["joints"] = _zero_conf_copy(src["joints"])
+        frames[i]["landmarks2d"] = _zero_conf_copy(src.get("landmarks2d"))
+
     if len(valid_idx) == 1:
-        ref = frames[valid_idx[0]]["joints"]
         for i in range(n):
             if frames[i]["joints"] is None:
-                frames[i]["joints"] = [list(j) for j in ref]
-                for joint in frames[i]["joints"]:
-                    joint[3] = 0.0
+                fill_copy(i, valid_idx[0])
         return frames
 
     for i in range(n):
@@ -125,19 +163,15 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
         nxt = min((j for j in valid_idx if j > i), default=None)
 
         if prev is None:
-            ref = frames[nxt]["joints"]
-            frames[i]["joints"] = [list(j) for j in ref]
-            for joint in frames[i]["joints"]:
-                joint[3] = 0.0
+            fill_copy(i, nxt)
         elif nxt is None:
-            ref = frames[prev]["joints"]
-            frames[i]["joints"] = [list(j) for j in ref]
-            for joint in frames[i]["joints"]:
-                joint[3] = 0.0
+            fill_copy(i, prev)
         else:
             pj = frames[prev]["joints"]
             nj = frames[nxt]["joints"]
             alpha = (i - prev) / (nxt - prev)
+
+            # 3-D joints: geometric interpolation (hip-relative for legs).
             interp = []
             for a, b in zip(pj, nj):
                 idx = len(interp)
@@ -155,6 +189,18 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
                     p3d = np.array(a[:3]) + alpha * (np.array(b[:3]) - np.array(a[:3]))
                 interp.append([float(p3d[0]), float(p3d[1]), float(p3d[2]), 0.0])
             frames[i]["joints"] = interp
+
+            # 2-D overlay landmarks: same interpolation (confidence zeroed).
+            p2 = frames[prev].get("landmarks2d")
+            n2 = frames[nxt].get("landmarks2d")
+            if p2 is not None and n2 is not None:
+                frames[i]["landmarks2d"] = _lerp_pose(p2, n2, alpha)
+            elif p2 is not None:
+                frames[i]["landmarks2d"] = _zero_conf_copy(p2)
+            elif n2 is not None:
+                frames[i]["landmarks2d"] = _zero_conf_copy(n2)
+            else:
+                frames[i]["landmarks2d"] = None
 
     return frames
 
@@ -358,11 +404,14 @@ def process_video(
                     detection = landmarker.detect_for_video(mp_image, timestamp_ms)
 
                     joints = None
+                    landmarks2d = None
                     confidences = _extract_confidence(detection)
                     if detection.pose_world_landmarks and confidences is not None:
                         world_pose = detection.pose_world_landmarks[0]
+                        image_pose = detection.pose_landmarks[0]
                         joints = []
-                        for wlm, conf in zip(world_pose, confidences):
+                        landmarks2d = []
+                        for wlm, ilm, conf in zip(world_pose, image_pose, confidences):
                             # Viewer coordinate convention (ADR-009):
                             #   x → right, y → up (invert), z → depth (invert)
                             joints.append([
@@ -371,11 +420,21 @@ def process_video(
                                 float(-wlm.z),
                                 conf,
                             ])
+                            # Image-space convention for the video overlay
+                            # (documented in docs/DATA_MODEL.md §):
+                            #   x → right, y → down, values in [0, 1],
+                            #   origin at the top-left corner of the frame.
+                            landmarks2d.append([
+                                float(ilm.x),
+                                float(ilm.y),
+                                conf,
+                            ])
 
                     # Original source timestamp.
                     frames.append({
                         "time": frame_index / source_fps,
                         "joints": joints,
+                        "landmarks2d": landmarks2d,
                     })
                     sampled_index += 1
 
