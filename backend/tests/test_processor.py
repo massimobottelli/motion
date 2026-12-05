@@ -19,9 +19,10 @@ import pytest
 from app.processor import (
     BONES,
     JOINT_NAMES,
+    _estimate_stride_frequency,
     _interpolate_missing_frames,
     _normalise_pose,
-    _smooth_joints_1d,
+    _smooth_cyclic,
 )
 from app.schemas import AnimationResponse
 
@@ -171,43 +172,109 @@ class TestInterpolation:
         assert result[1]["landmarks2d"] is None
 
 
-class TestSmoothing:
-    """Test _smooth_joints_1d()."""
+class TestStrideFrequency:
+    """Test _estimate_stride_frequency()."""
 
-    def test_short_frame_list_unchanged(self):
+    FPS = 30.0
+
+    @staticmethod
+    def _frames_from_ankle_y(values, fps: float) -> list[dict]:
+        """Build frames whose ankles follow the given vertical series."""
+        frames = []
+        for i, v in enumerate(values):
+            joints = [[0.0, 0.0, 0.0, 1.0] for _ in range(33)]
+            joints[27] = [0.0, float(v), 0.0, 0.9]  # left ankle
+            joints[28] = [0.0, float(v), 0.0, 0.9]  # right ankle
+            frames.append({"time": i / fps, "joints": joints})
+        return frames
+
+    def test_detects_pure_periodic_signal(self):
+        t = np.arange(150) / self.FPS
+        frames = self._frames_from_ankle_y(np.sin(2 * np.pi * 2.0 * t), self.FPS)
+        hz = _estimate_stride_frequency(frames, self.FPS)
+        assert hz is not None
+        assert hz == pytest.approx(2.0, abs=0.1)
+
+    def test_returns_none_for_short_clip(self):
+        t = np.arange(10) / self.FPS
+        frames = self._frames_from_ankle_y(np.sin(2 * np.pi * 2.0 * t), self.FPS)
+        assert _estimate_stride_frequency(frames, self.FPS) is None
+
+    def test_returns_none_for_random_noise(self):
+        rng = np.random.default_rng(42)
+        frames = self._frames_from_ankle_y(rng.normal(size=150), self.FPS)
+        assert _estimate_stride_frequency(frames, self.FPS) is None
+
+    def test_returns_none_without_ankle_data(self):
         frames = [
-            {"time": 0.0, "joints": [[0.0, 0.0, 0.0, 1.0]]},
-            {"time": 1.0, "joints": [[1.0, 1.0, 1.0, 1.0]]},
+            {"time": i / self.FPS, "joints": [[0.0, 0.0, 0.0, 1.0]]}
+            for i in range(30)
         ]
-        result = _smooth_joints_1d(frames, window=3)
-        assert result[0]["joints"][0][0] == pytest.approx(0.0)
+        assert _estimate_stride_frequency(frames, self.FPS) is None
 
-    def test_smoothing_reduces_noise(self):
-        """A single spike in a run of zeros should be attenuated."""
-        frames = []
-        for i in range(7):
-            val = 5.0 if i == 3 else 0.0
-            frames.append({
-                "time": float(i),
-                "joints": [[val, val, val, 1.0]],
-            })
-        result = _smooth_joints_1d(frames, window=3)
-        # After smoothing the spike should be < 3.0
-        assert result[3]["joints"][0][0] < 3.0
-        assert result[3]["joints"][0][0] > 1.0
 
-    def test_missing_frames_skipped(self):
-        frames = []
-        for i in range(5):
-            if i == 2:
-                frames.append({"time": float(i), "joints": None})
-            else:
-                frames.append({
-                    "time": float(i),
-                    "joints": [[float(i), float(i), float(i), 1.0]],
-                })
-        result = _smooth_joints_1d(frames, window=3)
-        assert result[2]["joints"] is None
+class TestCyclicSmoothing:
+    """Test _smooth_cyclic()."""
+
+    FPS = 30.0
+
+    @staticmethod
+    def _frames_from_series(values, fps: float) -> list[dict]:
+        return [
+            {"time": i / fps, "joints": [[float(v), float(v), float(v), 1.0]]}
+            for i, v in enumerate(values)
+        ]
+
+    @staticmethod
+    def _series(frames: list[dict]) -> np.ndarray:
+        return np.array([f["joints"][0][0] for f in frames])
+
+    def test_high_frequency_noise_is_attenuated(self):
+        t = np.arange(180) / self.FPS
+        signal = np.sin(2 * np.pi * 2.0 * t)          # 2 Hz gait-like cycle
+        noise = 0.5 * np.sin(2 * np.pi * 14.0 * t)    # 14 Hz detection noise
+        frames = self._frames_from_series(signal + noise, self.FPS)
+        out = _smooth_cyclic(frames, self.FPS, stride_hz=2.0)  # cutoff 6 Hz
+        assert np.std(self._series(out) - signal) < 0.25 * np.std(noise)
+
+    def test_single_frame_spike_is_removed_without_distorting_fit(self):
+        t = np.arange(180) / self.FPS
+        signal = np.sin(2 * np.pi * 2.0 * t)
+        frames = self._frames_from_series(signal, self.FPS)
+        frames[90]["joints"][0][0] += 0.6  # one glaring detection spike
+        out = _smooth_cyclic(frames, self.FPS, stride_hz=2.0)
+        # The harmonic fit stays locked to the clean cycle everywhere ...
+        assert np.std(self._series(out) - signal) < 0.05
+        # ... and the spike itself is gone (residual winsorised, MAD ~ 0).
+        assert abs(self._series(out)[90] - signal[90]) < 0.1
+
+    def test_cyclic_amplitude_and_phase_preserved(self):
+        t = np.arange(180) / self.FPS
+        signal = np.sin(2 * np.pi * 1.5 * t)          # slow, clean cycle
+        frames = self._frames_from_series(signal, self.FPS)
+        out = _smooth_cyclic(frames, self.FPS, stride_hz=1.5)  # cutoff 4.5 Hz
+        assert np.max(np.abs(self._series(out))) == pytest.approx(1.0, abs=0.1)
+        assert np.std(self._series(out) - signal) < 0.05
+
+    def test_default_cutoff_without_stride(self):
+        t = np.arange(180) / self.FPS
+        signal = np.sin(2 * np.pi * 2.0 * t)
+        noise = 0.5 * np.sin(2 * np.pi * 14.0 * t)
+        frames = self._frames_from_series(signal + noise, self.FPS)
+        out = _smooth_cyclic(frames, self.FPS, stride_hz=None)  # cutoff 6 Hz
+        assert np.std(self._series(out) - signal) < 0.25 * np.std(noise)
+
+    def test_missing_frames_are_untouched(self):
+        t = np.arange(60) / self.FPS
+        frames = self._frames_from_series(np.sin(2 * np.pi * 2.0 * t), self.FPS)
+        frames.insert(2, {"time": 2 / self.FPS, "joints": None})
+        out = _smooth_cyclic(frames, self.FPS, stride_hz=2.0)
+        assert out[2]["joints"] is None
+
+    def test_short_sequence_unchanged(self):
+        frames = self._frames_from_series([0.0, 1.0, 0.0], self.FPS)
+        out = _smooth_cyclic(frames, self.FPS, stride_hz=2.0)
+        assert self._series(out)[1] == pytest.approx(1.0)
 
 
 class TestNormalisation:

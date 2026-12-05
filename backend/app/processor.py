@@ -1,21 +1,25 @@
 """Video decoding, pose estimation, and animation serialisation.
 
-Phase 2+ additions (animation quality):
-- Temporal smoothing via centred moving average (adaptive per joint group).
-- Missing-frame interpolation with explicit confidence=0 markers.
-- Real per-joint confidence from MediaPipe normalised landmarks.
-- Coordinate normalisation using median torso height.
-- Source-accurate timestamps.
+Post-processing pipeline, tuned for cyclic motion such as running:
 
-Phase 3 improvements (2026-11-30) — leg accuracy enhancements:
-- Adaptive window sizing: torso joints use window=3, arms=5, legs=5
-  because lower-limb detections are inherently noisier.
-- Z-depth stabilisation: confidence-weighted median filtering on leg
-  joints (knees, ankles, heels, feet) to reduce monocular depth jitter.
-- Geometric missing-frame interpolation: leg joints interpolated as
-  relative offsets from hip anchors, preserving skeletal geometry.
+1. Missing-frame interpolation — plain linear interpolation between the
+   nearest valid frames, with explicit ``confidence = 0.0`` markers so
+   the frontend can distinguish estimates from genuine observations.
+2. Stride-frequency estimation — dominant gait-cycle frequency (0.5–4 Hz)
+   detected from the vertical ankle trajectories via an FFT peak search.
+3. Cyclic-motion smoothing — single-frame detection spikes are removed
+   (Hampel-style mask: only samples beyond 4 local MADs are corrected);
+   each joint trajectory is modelled as a small Fourier
+   series locked to the detected stride frequency (plus a linear trend),
+   and only the slow, winsorised residual of that model is kept on top.
+   Regular circular running motion survives intact and perfectly smooth;
+   noise that is not locked to the gait cycle does not (ADR-015).
+4. Coordinate normalisation — scale divided by the median torso height.
 
-Overlay additions (2026-11-30) — video preview skeleton:
+Also preserved: per-joint confidence from MediaPipe normalised landmarks
+and source-accurate timestamps.
+
+Overlay additions — video preview skeleton:
 - ``landmarks2d`` per frame: [x, y, visibility] triples in normalised
   image space (origin top-left, x right, y down, values in [0, 1]).
   Used by the frontend to draw joints/bones over the original video.
@@ -58,18 +62,31 @@ JOINT_NAMES = [
 _LEFT_SHOULDER, _RIGHT_SHOULDER = 11, 12
 _LEFT_HIP, _RIGHT_HIP = 23, 24
 
-# Leg chains (MediaPipe left/right): hip -> knee -> ankle -> heel / foot_index
-_LEG_CHAINS = [
-    [23, 25, 27, 29, 31],  # left
-    [24, 26, 28, 30, 32],  # right
-]
+# Ankle indices — their vertical trajectory drives stride estimation.
+_LEFT_ANKLE, _RIGHT_ANKLE = 27, 28
 
-# Smoothing window sizes per anatomical group (odd numbers for centred windows).
-_ADAPTIVE_WINDOWS = {
-    "torso": 3,     # head, neck, shoulders — low noise
-    "arms": 5,      # elbows, wrists, hands — moderate motion
-    "legs": 5,      # knees, ankles, feet — high detection noise
-}
+# Stride-frequency search band (running strides ≈ 0.5–4 Hz).
+_STRIDE_MIN_HZ = 0.5
+_STRIDE_MAX_HZ = 4.0
+
+# Cyclic-motion smoothing configuration (ADR-015):
+# - despiking: a median filter (window 5) removes single-frame spikes;
+# - harmonic model: least-squares fit of _HARMONICS_KEPT harmonics of the
+#   detected stride frequency plus a linear trend — the natural
+#   parametric model for regular, circular running motion;
+# - residual: what the model cannot explain (stride-to-stride
+#   irregularities) is winsorised at _WINSORIZE_MAD robust MADs and
+#   low-passed at _RESIDUAL_CUTOFF_FACTOR × stride frequency, so only the
+#   slow modulation of the cycle is kept on top of the model;
+# - clips without a dominant stride frequency fall back to a plain
+#   zero-phase low-pass at _DEFAULT_CUTOFF_HZ;
+# - cutoffs never exceed 80 % of the sampling Nyquist frequency.
+_HARMONICS_KEPT = 3
+_RESIDUAL_CUTOFF_FACTOR = 1.0
+_WINSORIZE_MAD = 2.5
+_DESPIKE_WINDOW = 5
+_DEFAULT_CUTOFF_HZ = 6.0
+_NYQUIST_HEADROOM = 0.8
 
 # ── Post-processing helpers ─────────────────────────────────────────────────
 
@@ -86,15 +103,6 @@ def _extract_confidence(
     if not detection.pose_landmarks or not detection.pose_world_landmarks:
         return None
     return [float(landmark.visibility) for landmark in detection.pose_landmarks[0]]
-
-
-def _get_joint_group(idx: int) -> str:
-    """Return the anatomical group for a joint index."""
-    if idx >= 23:
-        return "legs"
-    if idx >= 11:
-        return "arms"
-    return "torso"
 
 
 def _zero_conf_copy(src: list[list[float]] | None) -> list[list[float]] | None:
@@ -125,16 +133,11 @@ def _lerp_pose(
 def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
     """Interpolate joints for frames where no person was detected.
 
-    Interpolated joints receive ``confidence = 0.0`` so the frontend can
-    distinguish them from genuine observations (AI_WORKFLOW.md §10).
-
-    For leg joints (indices >= 25) the interpolation uses **relative angles**
-    from the hip/knee/ankle anchors so that rigid bone-segment geometry is
-    preserved even when whole frames are missing (tasks 2, 6).
-
-    When ``landmarks2d`` (image-space overlay points) is present on the
-    neighbouring frames it is interpolated the same way so the video
-    overlay stays in sync with the 3D skeleton.
+    Plain linear interpolation between the nearest valid neighbouring
+    frames.  Interpolated samples carry ``confidence = 0.0`` so the
+    frontend can distinguish them from genuine observations
+    (AI_WORKFLOW.md §10).  ``landmarks2d`` is interpolated the same way
+    so the video overlay stays in sync with the 3D skeleton.
 
     Frames that already have valid joints are left untouched.
     """
@@ -167,28 +170,10 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
         elif nxt is None:
             fill_copy(i, prev)
         else:
-            pj = frames[prev]["joints"]
-            nj = frames[nxt]["joints"]
             alpha = (i - prev) / (nxt - prev)
-
-            # 3-D joints: geometric interpolation (hip-relative for legs).
-            interp = []
-            for a, b in zip(pj, nj):
-                idx = len(interp)
-                if idx >= 25:
-                    # Leg joints: interpolate relative to hip anchor to
-                    # preserve skeletal geometry (task 4 — geometric interp).
-                    hip_prev = np.array(a[:3])
-                    hip_next = np.array(b[:3])
-                    hip_interp = hip_prev + alpha * (hip_next - hip_prev)
-                    diff_prev = np.array(a[:3]) - hip_prev
-                    diff_next = np.array(b[:3]) - hip_next
-                    diff_interp = diff_prev + alpha * (diff_next - diff_prev)
-                    p3d = hip_interp + diff_interp
-                else:
-                    p3d = np.array(a[:3]) + alpha * (np.array(b[:3]) - np.array(a[:3]))
-                interp.append([float(p3d[0]), float(p3d[1]), float(p3d[2]), 0.0])
-            frames[i]["joints"] = interp
+            frames[i]["joints"] = _lerp_pose(
+                frames[prev]["joints"], frames[nxt]["joints"], alpha
+            )
 
             # 2-D overlay landmarks: same interpolation (confidence zeroed).
             p2 = frames[prev].get("landmarks2d")
@@ -205,111 +190,276 @@ def _interpolate_missing_frames(frames: list[dict]) -> list[dict]:
     return frames
 
 
-def _smooth_joints_1d(frames: list[dict], window: int = 3) -> list[dict]:
-    """Apply a centred moving average to each joint's x, y, z across frames.
+def _lowpass_zero_phase(x: np.ndarray, fps: float, cutoff: float) -> np.ndarray:
+    """Zero-phase low-pass filter along a 1-D series.
 
-    Uses **adaptive window sizes** based on anatomical group — torso joints get
-    window=3, arms get window=5, and leg joints get window=5 — because leg
-    detections are inherently noisier and require stronger temporal filtering
-    (task 3 — adaptive window sizing).
+    Pipeline: linear detrend → reflection padding → smooth Butterworth
+    frequency gain ``1 / (1 + (f / cutoff) ** 8)`` → inverse FFT → trim
+    and re-add the trend.  Because the frequency gain is real and even,
+    the filtered signal has no phase delay: a periodic (cyclic) motion is
+    smoothed without being shifted in time or reshaped (ADR-015).
+    """
+    n = x.shape[0]
+    t = np.arange(n, dtype=float)
 
-    Invalid frames (``joints is None``) are skipped.  At least *window*
-    frames are required for the filter to take effect.
+    # Linear detrend: removes start/end offsets so the padded series does
+    # not wrap around a jump at the boundary.
+    tm = t.mean()
+    xm = x.mean()
+    denom = float(((t - tm) ** 2).sum())
+    slope = float(((t - tm) * (x - xm)).sum()) / denom if denom > 0 else 0.0
+    trend = xm + slope * (t - tm)
+    y = x - trend
+
+    # Reflection padding (≥ one cutoff period) limits edge ringing.
+    pad = min(n - 1, max(4, int(round(fps / cutoff))))
+    y = np.pad(y, pad, mode="reflect")
+
+    spectrum = np.fft.rfft(y)
+    freqs = np.fft.rfftfreq(y.shape[0], d=1.0 / fps)
+    gain = 1.0 / (1.0 + (freqs / cutoff) ** 8)
+    y = np.fft.irfft(spectrum * gain, n=y.shape[0])[pad:pad + n]
+
+    return y + trend
+
+
+def _median_filter(x: np.ndarray, window: int = _DESPIKE_WINDOW) -> np.ndarray:
+    """Sliding-window median.
+
+    Removes single-frame detection spikes without introducing the
+    threshold-step artefacts of partial outlier blending.
+    """
+    n = x.shape[0]
+    half = window // 2
+    out = x.copy()
+    for i in range(n):
+        out[i] = np.median(x[max(0, i - half):i + half + 1])
+    return out
+
+
+def _despike(x: np.ndarray, window: int = _DESPIKE_WINDOW, k: float = 4.0) -> np.ndarray:
+    """Hampel-style spike rejection.
+
+    Only samples deviating more than ``k`` robust MADs from the local
+    median are replaced by that median; every other sample passes
+    through unchanged.  Unlike a plain median filter this leaves
+    high-frequency *signal* content intact, so it is safe to use on the
+    input of the harmonic fit.
+    """
+    n = x.shape[0]
+    half = window // 2
+    out = x.copy()
+    for i in range(n):
+        chunk = x[max(0, i - half):i + half + 1]
+        med = np.median(chunk)
+        mad = np.median(np.abs(chunk - med)) * 1.4826
+        if mad > 0 and abs(x[i] - med) > k * mad:
+            out[i] = med
+    return out
+
+
+def _stride_reference(frames: list[dict]) -> np.ndarray | None:
+    """Mean vertical ankle trajectory used as the periodicity reference.
+
+    Averaging the two ankles makes the signal invariant to MediaPipe
+    left/right label swaps (common in side-view footage), and the median
+    filter removes single-frame spikes that would otherwise swamp the
+    spectrum.  Gaps are filled linearly so the series is uniform.
     """
     n = len(frames)
-    if n < 3 or window < 3:
+    ys = np.full((2, n), np.nan)
+    for t, frame in enumerate(frames):
+        joints = frame.get("joints")
+        if joints is None:
+            continue
+        for k, idx in enumerate((_LEFT_ANKLE, _RIGHT_ANKLE)):
+            if idx < len(joints) and len(joints[idx]) >= 3:
+                ys[k, t] = joints[idx][1]
+    counts = (~np.isnan(ys)).sum(axis=0)
+    if not (counts > 0).any():
+        return None
+    y = np.full(n, np.nan)
+    observed = counts > 0
+    y[observed] = np.nansum(ys, axis=0)[observed] / counts[observed]
+
+    valid = ~np.isnan(y)
+    if valid.sum() < 16:
+        return None
+    if valid.sum() < n:
+        t_idx = np.arange(n)
+        y = np.interp(t_idx, t_idx[valid], y[valid])
+    return _median_filter(y)
+
+
+def _estimate_stride_frequency(frames: list[dict], fps: float) -> float | None:
+    """Estimate the dominant stride (gait-cycle) frequency in Hz.
+
+    FFT peak search on the ankle reference signal in the 0.5-4 Hz band.
+    Returns ``None`` when no dominant periodicity is found (too few
+    cycles, non-cyclic motion, or missing ankle data); the caller then
+    falls back to the default low-pass cutoff.
+    """
+    n = len(frames)
+    if fps <= 0 or n < 16:
+        return None
+    y = _stride_reference(frames)
+    if y is None:
+        return None
+
+    spectrum = np.abs(np.fft.rfft(y - y.mean()))
+    freqs = np.fft.rfftfreq(n, d=1.0 / fps)
+    band = (freqs >= _STRIDE_MIN_HZ) & (freqs <= _STRIDE_MAX_HZ)
+    if not band.any():
+        return None
+    band_amp = spectrum[band]
+    peak_amp = float(band_amp.max())
+    # Require a clearly dominant peak (running is strongly periodic);
+    # flat spectra indicate non-cyclic motion or pure noise.
+    if peak_amp <= 0.0 or peak_amp < 4.0 * float(band_amp.mean()):
+        return None
+
+    peak_hz = float(freqs[band][int(np.argmax(band_amp))])
+    # Require at least two full cycles in the clip for a reliable estimate.
+    if (n / fps) * peak_hz < 2.0:
+        return None
+    return peak_hz
+
+
+def _harmonic_design(f: float, t: np.ndarray, harmonics: int) -> np.ndarray:
+    """Design matrix of the cyclic-motion model (ADR-015).
+
+    Columns: a constant, a linear trend, and ``harmonics`` cos/sin
+    pairs at integer multiples of the stride frequency — the natural
+    parametric model for regular, circular motion such as running legs.
+    """
+    cols = [np.ones_like(t), t]
+    for k in range(1, harmonics + 1):
+        cols.append(np.cos(2 * np.pi * k * f * t))
+        cols.append(np.sin(2 * np.pi * k * f * t))
+    return np.column_stack(cols)
+
+
+def _refine_stride_frequency(
+    frames: list[dict], fps: float, stride_hz: float
+) -> float:
+    """Refine the stride estimate by minimising the harmonic-fit residual.
+
+    The FFT bin resolution (``fps / n``) is coarse; a frequency error of
+    half a bin would progressively de-phase the harmonic model over a
+    few seconds.  A cheap 1-D scan around the initial estimate
+    (±15 %, 61 steps) pins the frequency to well below the bin width.
+    """
+    y = _stride_reference(frames)
+    if y is None:
+        return stride_hz
+    t = np.arange(y.shape[0]) / fps
+    best_f, best_score = stride_hz, np.inf
+    for f in np.linspace(stride_hz * 0.85, stride_hz * 1.15, 61):
+        design = _harmonic_design(float(f), t, _HARMONICS_KEPT)
+        coef = np.linalg.lstsq(design, y, rcond=None)[0]
+        score = float(np.median(np.abs(y - design @ coef)))
+        if score < best_score:
+            best_f, best_score = float(f), score
+    return best_f
+
+
+def _smooth_cyclic(
+    frames: list[dict], fps: float, stride_hz: float | None
+) -> list[dict]:
+    """Smooth all joint trajectories with a cyclic-motion model (ADR-015).
+
+    When a stride frequency is available (regular, repetitive movement
+    such as running), each trajectory is decomposed as:
+
+    1. a harmonic model — ``_HARMONICS_KEPT`` harmonics of the stride
+       frequency plus a linear trend, fitted by least squares on despiked
+       data so that single-frame spikes cannot skew the coefficients.
+       This is the natural parametric form of a regular circular gait and
+       passes through unchanged (and perfectly smooth);
+    2. a residual — everything the model cannot explain, measured on
+       the raw series so that real spikes show up as outliers and are
+       clipped by the winsoriser.  Only the slow part of the residual
+       (stride-to-stride irregularities) is kept, via a zero-phase
+       low-pass at ``_RESIDUAL_CUTOFF_FACTOR`` × stride frequency.
+
+    Noise that is not locked to the gait cycle — single-frame spikes,
+    monocular jitter, in-band detection noise — cancels out of (1)
+    and is removed from (2).
+
+    Without a detected stride frequency the function falls back to a
+    plain zero-phase low-pass at ``_DEFAULT_CUTOFF_HZ``.
+
+    Frames with ``joints is None`` are left untouched.  Confidence
+    values are never modified.
+    """
+    n = len(frames)
+    if n < 8 or fps <= 0:
         return frames
 
-    num_joints = len(frames[0]["joints"]) if frames[0].get("joints") else 0
+    design = None
+    if stride_hz is not None and stride_hz > 0:
+        f0 = _refine_stride_frequency(frames, fps, stride_hz)
+        cutoff = _RESIDUAL_CUTOFF_FACTOR * f0
+        t = np.arange(n) / fps
+        design = _harmonic_design(f0, t, _HARMONICS_KEPT)
+    else:
+        cutoff = _DEFAULT_CUTOFF_HZ
+    cutoff = float(min(cutoff, _NYQUIST_HEADROOM * fps / 2.0))
+    if cutoff <= 0:
+        return frames
+
+    num_joints = 0
+    for frame in frames:
+        joints = frame.get("joints")
+        if joints:
+            num_joints = max(num_joints, len(joints))
     if num_joints == 0:
         return frames
 
-    xs = np.full((num_joints, n), np.nan)
-    ys = np.full((num_joints, n), np.nan)
-    zs = np.full((num_joints, n), np.nan)
-
-    for t, frame in enumerate(frames):
-        if frame["joints"] is None:
+    # Collect per-joint coordinate series (NaN where a joint is missing).
+    pos = np.full((num_joints, n, 3), np.nan)
+    for t_i, frame in enumerate(frames):
+        joints = frame.get("joints")
+        if joints is None:
             continue
-        for j_idx, j in enumerate(frame["joints"]):
-            if j_idx < num_joints:
-                xs[j_idx, t] = j[0]
-                ys[j_idx, t] = j[1]
-                zs[j_idx, t] = j[2]
+        for j_idx, joint in enumerate(joints):
+            if j_idx < num_joints and len(joint) >= 3:
+                pos[j_idx, t_i, :] = joint[:3]
 
-    # Pre-compute adaptive windows per joint index
-    adaptive_wins = [
-        _ADAPTIVE_WINDOWS.get(_get_joint_group(ji), window) for ji in range(num_joints)
-    ]
-
+    t_idx = np.arange(n)
     for j_idx in range(num_joints):
-        w = adaptive_wins[j_idx]
-        half = w // 2
-        for t in range(n):
-            if np.isnan(xs[j_idx, t]):
-                continue
-            start = max(0, t - half)
-            end = min(n, t + half + 1)
-            valid = [i for i in range(start, end) if not np.isnan(xs[j_idx, i])]
-            if len(valid) < 2:
-                continue
-            frames[t]["joints"][j_idx][0] = float(np.nanmean(xs[j_idx, start:end]))
-            frames[t]["joints"][j_idx][1] = float(np.nanmean(ys[j_idx, start:end]))
-            frames[t]["joints"][j_idx][2] = float(np.nanmean(zs[j_idx, start:end]))
+        for c in range(3):
+            x = pos[j_idx, :, c]
+            valid = ~np.isnan(x)
+            if valid.sum() < 8:
+                continue  # too few observations to filter meaningfully
+            if valid.sum() < n:
+                x = np.interp(t_idx, t_idx[valid], x[valid])
+            if design is not None:
+                coef = np.linalg.lstsq(design, _despike(x), rcond=None)[0]
+                base = design @ coef
+                resid = x - base
+                mad = np.median(np.abs(resid - np.median(resid))) * 1.4826
+                limit = _WINSORIZE_MAD * mad
+                resid = np.clip(resid, -limit, limit)
+                sd = base + _lowpass_zero_phase(resid, fps, cutoff)
+            else:
+                sd = _lowpass_zero_phase(x, fps, cutoff)
+            pos[j_idx, :, c] = sd
 
-    return frames
-
-
-def _stabilize_leg_z(frames: list[dict]) -> list[dict]:
-    """Reduce Z-depth jitter for leg joints using median-blend filtering.
-
-    Ankle, heel, and foot indices carry particularly noisy depth due to
-    monocular ambiguity and MediaPipe world-coord conventions.  This function
-    applies a confidence-weighted median correction only where deviation from
-    the local median exceeds 4 % of the typical step amplitude, blending back
-    by 70 % toward the median (task 2 — Z-depth stabilisation).
-
-    Operates on leg joints (indices 25-32) across the full frame sequence.
-    """
-    n = len(frames)
-    if n < 5:
-        return frames
-
-    leg_indices = range(25, 33)
-
-    for idx in leg_indices:
-        z_vals = np.full(n, np.nan)
-        c_vals = np.full(n, np.nan)
-        for t, f in enumerate(frames):
-            j = f["joints"]
-            if j is None or idx >= len(j):
-                continue
-            z_vals[t] = j[idx][2]
-            c_vals[t] = j[idx][3] if len(j) > 3 else 1.0
-
-        valid_mask = ~np.isnan(z_vals)
-        if valid_mask.sum() < 4:
+    # Write results back; frames without joints are skipped and their
+    # ``joints`` value stays ``None``.
+    for t_i, frame in enumerate(frames):
+        joints = frame.get("joints")
+        if joints is None:
             continue
-
-        # Confidence-weighted median with window=5
-        med_win = 5
-        half = med_win // 2
-        for t in range(n):
-            if np.isnan(z_vals[t]) or c_vals[t] < 0.3:
-                continue
-            start = max(0, t - half)
-            end = min(n, t + half + 1)
-            chunk = z_vals[start:end]
-            valid_chunk = chunk[~np.isnan(chunk)]
-            if len(valid_chunk) < 3:
-                continue
-            med = float(np.median(valid_chunk))
-            diff = med - z_vals[t]
-            # Only correct significant deviations (>0.04 units)
-            if abs(diff) > 0.04:
-                blend = 0.7 * c_vals[t]  # lower confidence → less correction
-                new_z = z_vals[t] + diff * blend
-                frames[t]["joints"][idx][2] = new_z
+        for j_idx, joint in enumerate(joints):
+            if j_idx < num_joints and len(joint) >= 3:
+                v = pos[j_idx, t_i]
+                if not np.isnan(v).any():
+                    joint[0] = float(v[0])
+                    joint[1] = float(v[1])
+                    joint[2] = float(v[2])
 
     return frames
 
@@ -449,10 +599,15 @@ def process_video(
         raise RuntimeError("Nessuna posa rilevata nel video. Verifica che la persona sia visibile.")
 
     # ── Post-processing pipeline ──────────────────────────────────────────
-    frames = _interpolate_missing_frames(frames)   # tasks 2, 6 — geometric interp for legs
-    frames = _stabilize_leg_z(frames)              # task 2b — Z-depth stabilisation
-    frames = _smooth_joints_1d(frames, window=3)   # task 1 — adaptive per anatomical group
-    frames = _normalise_pose(frames)                # tasks 4, 5
+    # 1. Fill missing frames (linear interpolation, confidence=0 markers).
+    # 2. Estimate the gait-cycle frequency from the ankle trajectories.
+    # 3. Cyclic-motion smoothing: stride-locked harmonic model + winsorised
+    #    low-passed residual, plain low-pass fallback without a stride (ADR-015).
+    # 4. Normalise the coordinate scale by the median torso height.
+    frames = _interpolate_missing_frames(frames)
+    stride_hz = _estimate_stride_frequency(frames, output_fps)
+    frames = _smooth_cyclic(frames, output_fps, stride_hz)
+    frames = _normalise_pose(frames)
 
     payload = {
         "fps": float(output_fps),

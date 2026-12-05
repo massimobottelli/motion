@@ -52,24 +52,47 @@ echo ""
 info "Checking prerequisites …"
 
 # ── Python ───────────────────────────────────────────────────────────────────
+# NOTE: use portable "grep -oE" — macOS BSD grep has no -P flag.
 PYTHON=""
-for candidate in python3 python; do
+# Try common names so Homebrew / python.org / pyenv installs are found.
+for candidate in python3.14 python3.13 python3.12 python3.11 python3 python; do
   if command -v "$candidate" &>/dev/null; then
-    ver=$("$candidate" --version 2>&1 | grep -oP '\d+\.\d+')
+    ver=$("$candidate" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
     major="${ver%%.*}"
     minor="${ver#*.}"
-    if [ "$major" -ge 3 ] && [ "$minor" -ge 11 ]; then
+    if [ -n "$ver" ] && [ "$major" -ge 3 ] && [ "$minor" -ge 11 ]; then
       PYTHON="$candidate"
       break
     fi
   fi
 done
 if [ -z "$PYTHON" ]; then
-  fail "Python ≥ 3.11 not found. Install it and try again."
+  fail "Python ≥ 3.11 not found. Install it (e.g. brew install python@3.12) and try again."
+fi
+pass "Python: $("$PYTHON" --version 2>&1)"
+
+# ── Node.js ──────────────────────────────────────────────────────────────────
+if command -v node &>/dev/null; then
+  node_ver=$(node --version 2>&1 | sed 's/^v//')
+  node_major="${node_ver%%.*}"
+  if [ "$node_major" -lt 20 ]; then
+    fail "Node.js ≥ 20 required (found v$node_ver)."
+  fi
+  pass "Node.js: v$(node --version 2>&1 | sed 's/^v//')"
+else
+  fail "Node.js not found. Install Node.js ≥ 20."
+fi
+
+if command -v npm &>/dev/null; then
+  pass "npm: $(npm --version 2>&1)"
+else
+  fail "npm not found."
+fi
+
 # ── FFmpeg ───────────────────────────────────────────────────────────────────
 if command -v ffmpeg &>/dev/null; then
   pass "FFmpeg: $(ffmpeg -version 2>&1 | head -1)"
-elif [ -f /opt/homebrew/bin/ffmpeg ]; then
+elif [ -x /opt/homebrew/bin/ffmpeg ]; then
   warn "FFmpeg found via Homebrew but not on PATH. Adding …"
   export PATH="/opt/homebrew/bin:$PATH"
   pass "FFmpeg: $(ffmpeg -version 2>&1 | head -1)"
@@ -79,8 +102,7 @@ else
 fi
 
 sep
-fi
-pass "Python: $("$PYTHON" --version 2>&1)"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 2. Backend — Python virtual environment + dependencies
 # ══════════════════════════════════════════════════════════════════════════════
@@ -100,6 +122,25 @@ else
 fi
 
 # Detect the right pip
+if [ -x "$VENV_DIR/bin/pip" ]; then
+  PIP="$VENV_DIR/bin/pip"
+  VENV_PYTHON="$VENV_DIR/bin/python"
+elif [ -x "$VENV_DIR/Scripts/pip" ]; then
+  PIP="$VENV_DIR/Scripts/pip"
+  VENV_PYTHON="$VENV_DIR/Scripts/python"
+else
+  fail "pip not found inside the virtual environment."
+fi
+
+info "Installing / upgrading pip …"
+"$PIP" install --upgrade pip --quiet 2>&1 | tail -1
+
+info "Installing Python dependencies …"
+"$PIP" install -r requirements.txt --quiet 2>&1 | tail -1
+pass "Python dependencies installed"
+
+cd "$SCRIPT_DIR"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 3. MediaPipe model
 # ══════════════════════════════════════════════════════════════════════════════
@@ -119,6 +160,15 @@ elif [ "$SKIP_MODEL" = true ]; then
   warn "--skip-model set: model not downloaded."
   warn "  Download manually:  curl -L \"$MODEL_URL\" -o \"$MODEL_FILE\""
 else
+  info "Downloading pose_landmarker_lite.task …"
+  curl -L --progress-bar "$MODEL_URL" -o "$MODEL_FILE"
+  if [ -f "$MODEL_FILE" ]; then
+    pass "Model downloaded ($(du -h "$MODEL_FILE" | cut -f1))"
+  else
+    fail "Model download failed. Check internet connection."
+  fi
+fi
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 4. Frontend — npm dependencies
 # ══════════════════════════════════════════════════════════════════════════════
@@ -136,6 +186,11 @@ if [ "$SKIP_FRONTEND" = true ]; then
   warn "--skip-frontend set: npm install skipped."
 else
   info "Installing frontend dependencies …"
+  npm install 2>&1 | tail -5
+  pass "Frontend dependencies installed"
+fi
+
+cd "$SCRIPT_DIR"
 # ══════════════════════════════════════════════════════════════════════════════
 # 5. Verify
 # ══════════════════════════════════════════════════════════════════════════════
@@ -147,13 +202,38 @@ info "Running smoke checks …"
 
 # Test that the app can be imported (without starting the server)
 cd "$SCRIPT_DIR/backend"
-"$VENV_DIR/bin/python" -c "
+if "$VENV_PYTHON" -c "
 import sys
 sys.path.insert(0, '.')
 from app.main import app
 print('  ✓  FastAPI app imported successfully')
-" 2>&1 || warn "App import check failed (might need a first-run matplotlib font cache)."
+" 2>&1; then
+  pass "FastAPI app import check OK"
+else
+  warn "App import check failed (might need a first-run matplotlib font cache)."
+fi
+
+# Check frontend TypeScript compiles
+if [ "$SKIP_FRONTEND" = true ]; then
+  warn "--skip-frontend set: skipping TypeScript check."
+elif command -v npx &>/dev/null; then
+  cd "$SCRIPT_DIR/frontend"
+  if npx --yes tsc --noEmit 2>&1; then
+    pass "TypeScript compilation OK"
+  else
+    warn "TypeScript check failed (run manually: cd frontend && npx tsc --noEmit)"
+  fi
+  cd "$SCRIPT_DIR"
+else
+  warn "npx not available — skipping TypeScript check"
+fi
+
+cd "$SCRIPT_DIR"
+
 # ══════════════════════════════════════════════════════════════════════════════
+# 6. Summary
+# ══════════════════════════════════════════════════════════════════════════════
+
 echo ""
 sep
 echo -e "${GREEN}"
@@ -172,61 +252,3 @@ echo ""
 echo "  Open:  http://localhost:5173"
 echo "  API:   http://localhost:8000/docs"
 echo ""
-
-cd "$SCRIPT_DIR"
-
-# Check frontend TypeScript compiles
-if command -v npx &>/dev/null; then
-  cd "$SCRIPT_DIR/frontend"
-  npx --yes tsc --noEmit 2>&1 && pass "TypeScript compilation OK" || warn "TypeScript check failed (run manually: cd frontend && npx tsc --noEmit)"
-  cd "$SCRIPT_DIR"
-else
-  warn "npx not available — skipping TypeScript check"
-fi
-  npm install 2>&1 | tail -5
-  pass "Frontend dependencies installed"
-fi
-
-cd "$SCRIPT_DIR"
-  info "Downloading pose_landmarker_lite.task …"
-  curl -L --progress-bar "$MODEL_URL" -o "$MODEL_FILE"
-  if [ -f "$MODEL_FILE" ]; then
-    pass "Model downloaded ($(du -h "$MODEL_FILE" | cut -f1))"
-  else
-    fail "Model download failed. Check internet connection."
-  fi
-fi
-if [ -f "$VENV_DIR/bin/pip" ]; then
-  PIP="$VENV_DIR/bin/pip"
-elif [ -f "$VENV_DIR/Scripts/pip" ]; then
-  PIP="$VENV_DIR/Scripts/pip"
-else
-  fail "pip not found inside the virtual environment."
-fi
-
-info "Installing / upgrading pip …"
-"$PIP" install --upgrade pip --quiet 2>&1 | tail -1
-
-info "Installing Python dependencies …"
-"$PIP" install -r requirements.txt --quiet 2>&1 | tail -1
-pass "Python dependencies installed"
-
-cd "$SCRIPT_DIR"
-
-# ── Node.js ──────────────────────────────────────────────────────────────────
-if command -v node &>/dev/null; then
-  node_ver=$(node --version 2>&1 | sed 's/^v//')
-  node_major="${node_ver%%.*}"
-  if [ "$node_major" -lt 20 ]; then
-    fail "Node.js ≥ 20 required (found v$node_ver)."
-  fi
-  pass "Node.js: v$(node --version 2>&1 | sed 's/^v//')"
-else
-  fail "Node.js not found. Install Node.js ≥ 20."
-fi
-
-if command -v npm &>/dev/null; then
-  pass "npm: $(npm --version 2>&1)"
-else
-  fail "npm not found."
-fi

@@ -61,6 +61,27 @@ print(report["summary"])
 | Detection rate | Typically > 0.95 for well-lit side-view videos | Subject to failure with occlusions or fast motion |
 | Symmetry | MediaPipe world landmarks are not guaranteed to be symmetric | Scores reflect model bias + actual asymmetry in movement |
 
+### Measured on sample/sample.mov (front-facing run-in-place — hard case)
+
+Stride frequency estimated at ≈ 0.92 Hz (both ankles averaged, despiked). Values
+below are on mean ankle-y unless noted; "old" = pre-ADR-015 pipeline, "new" =
+stride-locked harmonic pipeline (ADR-015), median despike → K=3 harmonic fit →
+winsorised residual (2.5 MAD) low-passed at 1×f0.
+
+| Metric | Raw | Old | New (ADR-015) |
+|--------|-----|-----|---------------|
+| Temporal jitter (mean, all joints) | — | 0.0221 | **0.0136** (−38 %) |
+| Depth stability (mean_std, z) | — | 0.1079 | **0.1038** (−4 %) |
+| Ankle-y acceleration std (joint 27) | 0.0260 | 0.0260 | **0.0046** (−82 %) |
+| Ankle-y velocity inversions per second | 13.4 | 4.8 | **2.8** |
+| Max frame-to-frame joint displacement \|Δ\| | 1.21 | 0.30 | **0.08** |
+| Ankle-y amplitude std (distance from mean) | 0.115 | 0.112 | 0.108 (cycle preserved) |
+| Foot-contact excursions (local extrema count) | — | 26 | **15** |
+
+Interpretation: post-processing now removes spikes and step artefacts while
+leaving the cyclic leg waveform essentially unchanged; the remaining velocity
+inversions are the natural reversals of the gait cycle, not detection jitter.
+
 ## Recommended evaluation workflow
 
 1. Process each test video through the current pipeline.

@@ -119,6 +119,9 @@ Decision: animation coordinates must remain independent of camera controls.
 
 Camera transformations are visualization-only.
 
+The user must be able to inspect the same pose from different viewpoints
+without modifying the source animation.
+
 
 ## ADR-011 — Reentrant lock for JobStore
 
@@ -164,7 +167,7 @@ Test mode: setting ``MOTION_TEST=1`` before importing ``app.main`` disables the
 cleanup thread and skips ``job_store.close()`` during ``TestClient`` lifespans.
 
 
-## ADR-013 — Adaptive smoothing for lower-limb joints
+## ADR-013 — Adaptive smoothing for lower-limb joints *(superseded by ADR-015)*
 
 Decision: use different temporal smoothing windows per anatomical group — torso=3, arms=5, legs=5.
 
@@ -183,7 +186,7 @@ Impact:
   ≈ 67 ms) is well within the timescale of normal limb movement.
 
 
-## ADR-014 — Z-depth stabilisation for leg joints
+## ADR-014 — Z-depth stabilisation for leg joints *(superseded by ADR-015)*
 
 Decision: apply confidence-weighted median filtering only to leg Z coordinates.
 
@@ -198,4 +201,62 @@ Reason:
 Limitation:
 - Only affects the z-coordinate; X/Y smoothing is handled by adaptive moving average.
 - Threshold of 0.04 units was empirically chosen — larger values may over-correct.
-The user must be able to inspect the same pose from different viewpoints without modifying the source animation.
+
+
+## ADR-015 — Stride-locked harmonic modelling of cyclic motion
+
+Decision: replace the stacked post-processing heuristics of ADR-013/ADR-014
+(adaptive moving-average windows, Z-depth median-blend stabilisation,
+hip-relative geometric interpolation) with a stride-locked cyclic-motion model:
+each joint trajectory is decomposed into a harmonic model fitted to the
+detected gait-cycle frequency, plus a winsorised, low-passed residual.
+
+Reason:
+- The stacked filters fought each other: the median-blend acted only above a
+  hard 0.04 threshold, producing visible step artefacts (jerky feet), and the
+  moving average attenuated the extremes of the cyclic trajectory, flattening
+  the circular shape of the leg motion.
+- A plain low-pass filter cannot separate running motion from detection noise:
+  on the sample clip, in-band noise (1–2.75 Hz) overlaps the gait harmonics.
+  Raising the cutoff to preserve the waveform admits the noise; lowering it
+  flattens the cycle amplitude. A single zero-phase low-pass at 3× the stride
+  frequency still left ≈ 4 velocity inversions/s (raw: 12.3/s).
+- The robust separation is by phase, not by frequency: a Fourier model locked to
+  the stride frequency (K=3 harmonics + linear trend, least-squares fit) is the
+  natural parametric form of regular circular leg motion. Non-gait noise —
+  single-frame spikes, monocular jitter — is uncorrelated with the cycle and
+  cancels out of the fit. The unexplained residual is winsorised at 2.5 robust
+  MADs (this also kills single-frame spikes in the low-pass residual when
+  MAD≈0) and only its slow component (≤ 1.0× the stride frequency) is kept.
+  Empirically on the front-facing run-in-place sample: 2.8 inversions/s,
+  max frame-to-frame Δ 1.21→0.08, ankle-y acceleration std −82 %, while the
+  cycle amplitude is preserved (std −6 %).
+- The stride frequency is estimated from the vertical ankle trajectory (the
+  mean of both ankles — invariant to MediaPipe left/right label swaps —
+  despiked with a Hampel-style mask before the FFT). The FFT peak search runs
+  in 0.5–4 Hz and requires a clearly dominant peak and at least two full cycles.
+  Because the FFT bin resolution is coarse, the estimate is refined by a 1-D
+  residual-minimising scan (±15 %, 61 steps). When no dominant periodicity is
+  found, the pipeline falls back to a plain zero-phase low-pass at 6 Hz.
+- All filtering is zero-phase (real, even frequency gain in the Fourier domain),
+  so the cyclic motion is not shifted in time; linear detrending and reflection
+  padding limit edge artefacts.
+
+Simplification:
+- Removed: `_smooth_joints_1d`, `_stabilize_leg_z`, `_get_joint_group`,
+  `_ADAPTIVE_WINDOWS`, `_LEG_CHAINS` (unused) and the hip-relative
+  interpolation branch (algebraically identical to plain linear interpolation).
+- Added: `_median_filter`/`_despike` (Hampel-style spike rejection),
+  `_stride_reference`, `_estimate_stride_frequency`, `_refine_stride_frequency`,
+  `_harmonic_design`, `_smooth_cyclic`.
+
+Limitation:
+- The model improves the temporal consistency of cyclic motion only; it does not
+  resolve the monocular depth ambiguity (ADR-003) and makes no claim of
+  biomechanical accuracy.
+- Non-cyclic or too-short clips use the fixed 6 Hz fallback; clips with strong
+  cadence drift over many seconds degrade the fixed-frequency harmonic fit
+  (acceptable for the MVP clip lengths).
+- Harmonic content beyond K=3 (very stiff impacts) is conservatively flattened.
+
+Supersedes: ADR-013, ADR-014.
